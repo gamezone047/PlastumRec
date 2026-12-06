@@ -2,9 +2,17 @@
 
 Native Windows C++17 display recorder with a generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit.
 
+## Download
+
+### [Download PlastumRec.exe — Windows 64-bit](https://github.com/gamezone047/PlastumRec/releases/latest/download/PlastumRec.exe)
+
+This link downloads **only the standalone application EXE** from the latest release. No source code, asset folders, or ZIP extraction is needed; the icon and artwork are built into the app. Save it in a writable folder and run it. Future versions update automatically from GitHub.
+
+[Release notes and previous versions](https://github.com/gamezone047/PlastumRec/releases)
+
 ## Standalone executable
 
-Run `standalone\PlastumRec.exe`. Copy **just that file** wherever you want to keep it. No installer, FFmpeg, extracted libraries, image files, or Visual C++ runtime installation is needed. It uses Windows components and the installed graphics driver.
+Run the downloaded `PlastumRec.exe`. Copy **just that file** wherever you want to keep it. No installer, FFmpeg, extracted libraries, image files, or Visual C++ runtime installation is needed. It uses Windows components and the installed graphics driver.
 
 Normal recording writes only:
 
