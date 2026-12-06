@@ -13,6 +13,9 @@
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmsystem.h>
+#include <avrt.h>
+#include <array>
+#pragma comment(lib,"avrt.lib")
 #include <vector>
 #include <deque>
 #include <memory>
@@ -140,6 +143,8 @@ public:
     }
 };
 
+#include "gpu_cursor.hpp"
+
 // GPU desktop duplication and hardware video-processor scaling/conversion.
 class Desktop {
     ComPtr<IDXGIOutputDuplication> duplication;
@@ -150,8 +155,13 @@ class Desktop {
     ComPtr<ID3D11VideoProcessorEnumerator> processorEnum;
     ComPtr<ID3D11VideoProcessor> processor;
     ComPtr<ID3D11VideoProcessorInputView> inputView;
+    ComPtr<ID3D11VideoProcessorInputView> rawInputView;
+    ComPtr<ID3D11ShaderResourceView> rawView;
+    ComPtr<ID3D11RenderTargetView> cursorTarget;
+    GpuCursor pointer;
+    UINT sourceWidth=0,sourceHeight=0;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
-    RECT desktop{}; bool haveFrame=false;
+    RECT desktop{}; bool haveFrame=false,ownsFrame=false;
 public:
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11Texture2D> output;
@@ -166,10 +176,13 @@ public:
         DXGI_OUTDUPL_DESC description; duplication->GetDesc(&description);
         if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED) throw std::runtime_error("Rotated displays are not supported by this native capture path.");
         UINT sourceW=description.ModeDesc.Width,sourceH=description.ModeDesc.Height;
+        sourceWidth=sourceW; sourceHeight=sourceH;
         width=cfg.resolution?(UINT)outputWidths[cfg.resolution]:sourceW&~1u; height=cfg.resolution?(UINT)outputHeights[cfg.resolution]:sourceH&~1u;
         D3D11_TEXTURE2D_DESC td{}; td.Width=sourceW; td.Height=sourceH; td.MipLevels=1; td.ArraySize=1; td.Format=DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count=1; td.Usage=D3D11_USAGE_DEFAULT; td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
-        check(device->CreateTexture2D(&td,nullptr,&raw),"Create desktop texture"); td.MiscFlags=D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        check(device->CreateTexture2D(&td,nullptr,&raw),"Create desktop texture");
         check(device->CreateTexture2D(&td,nullptr,&cursor),"Create cursor texture");
+        check(device->CreateShaderResourceView(raw.Get(),nullptr,&rawView),"Create desktop shader view");
+        check(device->CreateRenderTargetView(cursor.Get(),nullptr,&cursorTarget),"Create cursor target"); pointer.init(device.Get());
         td.MiscFlags=0; td.Width=width; td.Height=height; td.Format=DXGI_FORMAT_NV12; td.BindFlags=D3D11_BIND_RENDER_TARGET;
         check(device->CreateTexture2D(&td,nullptr,&output),"Create NV12 encoder texture");
         check(device.As(&videoDevice),"GPU video processing unavailable"); check(context.As(&videoContext),"GPU video context unavailable");
@@ -177,6 +190,7 @@ public:
         check(videoDevice->CreateVideoProcessorEnumerator(&cd,&processorEnum),"Create GPU scaler"); check(videoDevice->CreateVideoProcessor(processorEnum.Get(),0,&processor),"Create GPU video processor");
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{}; iv.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
         check(videoDevice->CreateVideoProcessorInputView(cursor.Get(),processorEnum.Get(),&iv,&inputView),"Create capture video view");
+        check(videoDevice->CreateVideoProcessorInputView(raw.Get(),processorEnum.Get(),&iv,&rawInputView),"Create cursor-free capture view");
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{}; ov.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
         check(videoDevice->CreateVideoProcessorOutputView(output.Get(),processorEnum.Get(),&ov,&outputView),"Create encoder video view");
         RECT src{0,0,(LONG)sourceW,(LONG)sourceH}, full{0,0,(LONG)width,(LONG)height};
@@ -192,30 +206,51 @@ public:
         cs.Nominal_Range=D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
     }
+    ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
     bool frame() {
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        int64_t profileStart=clockTime(),profileAcquired=0,profileCursor=0;
+        static int64_t copyTicks=0,cursorTicks=0,scaleTicks=0;
+        static unsigned profileCount=0,visibleCount=0;
+#endif
+        // Keep ownership between captures: releasing early makes DXGI copy every
+        // intervening desktop update, even though we only need the latest one.
+        if(ownsFrame) { ownsFrame=false; check(duplication->ReleaseFrame(),"Release desktop frame"); }
         DXGI_OUTDUPL_FRAME_INFO info{}; ComPtr<IDXGIResource> acquired;
         HRESULT hr=duplication->AcquireNextFrame(0,&info,&acquired);
         if(SUCCEEDED(hr)) {
+            ownsFrame=true;
             ComPtr<ID3D11Texture2D> texture; hr=acquired.As(&texture);
             if(SUCCEEDED(hr)) { context->CopyResource(raw.Get(),texture.Get()); haveFrame=true; }
-            duplication->ReleaseFrame(); check(hr,"Read desktop texture");
+            check(hr,"Read desktop texture");
         } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
         if(!haveFrame) return false;
-        context->CopyResource(cursor.Get(),raw.Get());
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        profileAcquired=clockTime();
+#endif
         CURSORINFO ci{sizeof(ci)};
-        if(GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING)) {
-            ComPtr<IDXGISurface1> surface; HDC dc=nullptr;
-            if(SUCCEEDED(cursor.As(&surface)) && SUCCEEDED(surface->GetDC(FALSE,&dc))) {
-                ICONINFO icon{}; if(GetIconInfo(ci.hCursor,&icon)) {
-                    DrawIconEx(dc,ci.ptScreenPos.x-desktop.left-icon.xHotspot,ci.ptScreenPos.y-desktop.top-icon.yHotspot,ci.hCursor,0,0,0,nullptr,DI_NORMAL);
-                    if(icon.hbmColor) DeleteObject(icon.hbmColor); if(icon.hbmMask) DeleteObject(icon.hbmMask);
-                }
-                surface->ReleaseDC(nullptr);
-            }
+        bool showCursor=GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
+        if(showCursor) {
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+            ++visibleCount;
+#endif
+            context->CopyResource(cursor.Get(),raw.Get());
+            pointer.draw(device.Get(),context.Get(),rawView.Get(),cursorTarget.Get(),ci,desktop,sourceWidth,sourceHeight);
         }
-        D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.pInputSurface=inputView.Get();
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        profileCursor=clockTime();
+#endif
+        D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.pInputSurface=showCursor?inputView.Get():rawInputView.Get();
         check(videoContext->VideoProcessorBlt(processor.Get(),outputView.Get(),0,1,&stream),"Scale desktop frame on GPU");
-        context->Flush(); return true;
+        context->Flush();
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        copyTicks+=profileAcquired-profileStart; cursorTicks+=profileCursor-profileAcquired; scaleTicks+=clockTime()-profileCursor;
+        if(++profileCount==300) {
+            fprintf(stderr,"Desktop stage ms/frame: acquire %.2f, cursor %.2f, scale %.2f; cursor visible %u/300\n",double(copyTicks)/300/10000,double(cursorTicks)/300/10000,double(scaleTicks)/300/10000,visibleCount);
+            copyTicks=cursorTicks=scaleTicks=0; profileCount=visibleCount=0;
+        }
+#endif
+        return true;
     }
     std::vector<uint8_t> readNV12() {
         D3D11_TEXTURE2D_DESC td; output->GetDesc(&td); td.Usage=D3D11_USAGE_STAGING; td.BindFlags=0; td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -230,12 +265,39 @@ public:
 
 class NvEncoder {
     HMODULE library=nullptr; NV_ENCODE_API_FUNCTION_LIST api{}; void* encoder=nullptr;
-    NV_ENC_REGISTERED_PTR registered=nullptr; NV_ENC_OUTPUT_PTR bitstream=nullptr;
+    struct Slot {
+        ComPtr<ID3D11Texture2D> texture;
+        NV_ENC_REGISTERED_PTR registered=nullptr;
+        NV_ENC_OUTPUT_PTR bitstream=nullptr;
+        NV_ENC_INPUT_PTR mapped=nullptr;
+        HANDLE complete=nullptr; bool eventRegistered=false;
+    };
+    // Fixed pool absorbs GPU scheduling latency without growing with session length.
+    std::array<Slot,8> slots;
+    ComPtr<ID3D11DeviceContext> context;
+    size_t head=0,pending=0,capacity=1;
+    bool asynchronous=false,flushSent=false;
+    HANDLE flushEvent=nullptr; bool flushRegistered=false;
     UINT width=0,height=0; int fps=30;
     void require(NVENCSTATUS status,const char* message) { if(status!=NV_ENC_SUCCESS) throw std::runtime_error(std::string(message)+" (NVENC "+std::to_string(status)+")"); }
 public:
     NvEncoder()=default;
-    ~NvEncoder() { if(encoder) { if(registered) api.nvEncUnregisterResource(encoder,registered); if(bitstream) api.nvEncDestroyBitstreamBuffer(encoder,bitstream); api.nvEncDestroyEncoder(encoder); } if(library) FreeLibrary(library); }
+    ~NvEncoder() {
+        if(encoder) {
+            try { drain([](Packet){}); } catch(...) {}
+            for(auto& slot:slots) {
+                if(slot.mapped) api.nvEncUnmapInputResource(encoder,slot.mapped);
+                if(slot.registered) api.nvEncUnregisterResource(encoder,slot.registered);
+                if(slot.bitstream) api.nvEncDestroyBitstreamBuffer(encoder,slot.bitstream);
+                if(slot.eventRegistered) { NV_ENC_EVENT_PARAMS e{}; e.version=NV_ENC_EVENT_PARAMS_VER; e.completionEvent=slot.complete; api.nvEncUnregisterAsyncEvent(encoder,&e); }
+            }
+            if(flushRegistered) { NV_ENC_EVENT_PARAMS e{}; e.version=NV_ENC_EVENT_PARAMS_VER; e.completionEvent=flushEvent; api.nvEncUnregisterAsyncEvent(encoder,&e); }
+            api.nvEncDestroyEncoder(encoder);
+        }
+        for(auto& slot:slots) if(slot.complete) CloseHandle(slot.complete);
+        if(flushEvent) CloseHandle(flushEvent);
+        if(library) FreeLibrary(library);
+    }
     void init(Desktop& desktop,const Settings& cfg) {
         library=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         if(!library) throw std::runtime_error("NVIDIA hardware H.265 encoder is unavailable. Install an NVIDIA driver or select Windows HEVC.");
@@ -244,6 +306,11 @@ public:
         api.version=NV_ENCODE_API_FUNCTION_LIST_VER; require(create(&api),"Initialize NVIDIA driver interface");
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{}; open.version=NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER; open.device=desktop.device.Get(); open.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX; open.apiVersion=NVENCAPI_VERSION;
         require(api.nvEncOpenEncodeSessionEx(&open,&encoder),"Open NVIDIA HEVC session");
+        NV_ENC_CAPS_PARAM caps{}; caps.version=NV_ENC_CAPS_PARAM_VER; caps.capsToQuery=NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
+        int supported=0;
+        require(api.nvEncGetEncodeCaps(encoder,NV_ENC_CODEC_HEVC_GUID,&caps,&supported),"Query NVIDIA asynchronous encoding");
+        asynchronous=supported!=0; capacity=asynchronous?slots.size():1;
+        desktop.device->GetImmediateContext(&context);
         width=desktop.width; height=desktop.height; fps=cfg.fps;
         NV_ENC_PRESET_CONFIG preset{}; preset.version=NV_ENC_PRESET_CONFIG_VER; preset.presetCfg.version=NV_ENC_CONFIG_VER;
         require(api.nvEncGetEncodePresetConfigEx(encoder,NV_ENC_CODEC_HEVC_GUID,NV_ENC_PRESET_P4_GUID,NV_ENC_TUNING_INFO_LOW_LATENCY,&preset),"Read NVIDIA HEVC preset");
@@ -254,23 +321,72 @@ public:
         auto& vui=config.encodeCodecConfig.hevcConfig.hevcVUIParameters; vui.colourDescriptionPresentFlag=1; vui.videoSignalTypePresentFlag=1; vui.videoFormat=(NV_ENC_VUI_VIDEO_FORMAT)5; vui.colourPrimaries=(NV_ENC_VUI_COLOR_PRIMARIES)1; vui.transferCharacteristics=(NV_ENC_VUI_TRANSFER_CHARACTERISTIC)1; vui.colourMatrix=(NV_ENC_VUI_MATRIX_COEFFS)1; vui.videoFullRangeFlag=0;
         NV_ENC_INITIALIZE_PARAMS init{}; init.version=NV_ENC_INITIALIZE_PARAMS_VER; init.encodeGUID=NV_ENC_CODEC_HEVC_GUID; init.presetGUID=NV_ENC_PRESET_P4_GUID; init.tuningInfo=NV_ENC_TUNING_INFO_LOW_LATENCY;
         init.encodeWidth=width; init.encodeHeight=height; init.darWidth=width; init.darHeight=height; init.frameRateNum=cfg.fps; init.frameRateDen=1; init.enablePTD=1; init.encodeConfig=&config;
+        init.enableEncodeAsync=asynchronous?1:0;
         require(api.nvEncInitializeEncoder(encoder,&init),"Start NVIDIA H.265 encoder");
-        NV_ENC_REGISTER_RESOURCE resource{}; resource.version=NV_ENC_REGISTER_RESOURCE_VER; resource.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX; resource.resourceToRegister=desktop.output.Get(); resource.width=width; resource.height=height; resource.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12; resource.bufferUsage=NV_ENC_INPUT_IMAGE;
-        require(api.nvEncRegisterResource(encoder,&resource),"Register GPU capture texture"); registered=resource.registeredResource;
-        NV_ENC_CREATE_BITSTREAM_BUFFER buffer{}; buffer.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER; require(api.nvEncCreateBitstreamBuffer(encoder,&buffer),"Create compressed video buffer"); bitstream=buffer.bitstreamBuffer;
+        if(asynchronous) {
+            flushEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            if(!flushEvent) throw std::runtime_error("Create NVIDIA flush event failed");
+            NV_ENC_EVENT_PARAMS event{}; event.version=NV_ENC_EVENT_PARAMS_VER; event.completionEvent=flushEvent;
+            require(api.nvEncRegisterAsyncEvent(encoder,&event),"Register NVIDIA flush event"); flushRegistered=true;
+        }
+        for(size_t i=0;i<capacity;++i) {
+            auto& slot=slots[i]; D3D11_TEXTURE2D_DESC td{}; desktop.output->GetDesc(&td);
+            check(desktop.device->CreateTexture2D(&td,nullptr,&slot.texture),"Create queued encoder texture");
+            NV_ENC_REGISTER_RESOURCE resource{}; resource.version=NV_ENC_REGISTER_RESOURCE_VER; resource.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX; resource.resourceToRegister=slot.texture.Get(); resource.width=width; resource.height=height; resource.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12; resource.bufferUsage=NV_ENC_INPUT_IMAGE;
+            require(api.nvEncRegisterResource(encoder,&resource),"Register GPU capture texture"); slot.registered=resource.registeredResource;
+            NV_ENC_CREATE_BITSTREAM_BUFFER buffer{}; buffer.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER; require(api.nvEncCreateBitstreamBuffer(encoder,&buffer),"Create compressed video buffer"); slot.bitstream=buffer.bitstreamBuffer;
+            if(asynchronous) {
+                slot.complete=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+                if(!slot.complete) throw std::runtime_error("Create NVIDIA completion event failed");
+                NV_ENC_EVENT_PARAMS event{}; event.version=NV_ENC_EVENT_PARAMS_VER; event.completionEvent=slot.complete;
+                require(api.nvEncRegisterAsyncEvent(encoder,&event),"Register NVIDIA completion event"); slot.eventRegistered=true;
+            }
+        }
     }
-    Packet encode(int64_t time,bool key) {
-        NV_ENC_MAP_INPUT_RESOURCE mapped{}; mapped.version=NV_ENC_MAP_INPUT_RESOURCE_VER; mapped.registeredResource=registered;
+    bool ready() const { return pending<capacity; }
+    void encode(Desktop& desktop,int64_t time,bool key) {
+        if(!ready()) throw std::runtime_error("NVIDIA encode queue is full");
+        auto& slot=slots[(head+pending)%capacity];
+        context->CopyResource(slot.texture.Get(),desktop.output.Get()); context->Flush();
+        NV_ENC_MAP_INPUT_RESOURCE mapped{}; mapped.version=NV_ENC_MAP_INPUT_RESOURCE_VER; mapped.registeredResource=slot.registered;
         require(api.nvEncMapInputResource(encoder,&mapped),"Map GPU frame");
-        NV_ENC_PIC_PARAMS pic{}; pic.version=NV_ENC_PIC_PARAMS_VER; pic.inputBuffer=mapped.mappedResource; pic.bufferFmt=NV_ENC_BUFFER_FORMAT_NV12; pic.inputWidth=width; pic.inputHeight=height; pic.outputBitstream=bitstream; pic.pictureStruct=NV_ENC_PIC_STRUCT_FRAME; pic.inputTimeStamp=time; pic.inputDuration=second/fps;
+        slot.mapped=mapped.mappedResource;
+        if(slot.complete) ResetEvent(slot.complete);
+        NV_ENC_PIC_PARAMS pic{}; pic.version=NV_ENC_PIC_PARAMS_VER; pic.inputBuffer=slot.mapped; pic.bufferFmt=NV_ENC_BUFFER_FORMAT_NV12; pic.inputWidth=width; pic.inputHeight=height; pic.outputBitstream=slot.bitstream; pic.completionEvent=slot.complete; pic.pictureStruct=NV_ENC_PIC_STRUCT_FRAME; pic.inputTimeStamp=time; pic.inputDuration=second/fps;
         if(key) pic.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         auto hr=api.nvEncEncodePicture(encoder,&pic);
-        if(hr!=NV_ENC_SUCCESS) { api.nvEncUnmapInputResource(encoder,mapped.mappedResource); require(hr,"Encode desktop frame"); }
-        NV_ENC_LOCK_BITSTREAM lock{}; lock.version=NV_ENC_LOCK_BITSTREAM_VER; lock.outputBitstream=bitstream;
-        hr=api.nvEncLockBitstream(encoder,&lock);
-        if(hr!=NV_ENC_SUCCESS) { api.nvEncUnmapInputResource(encoder,mapped.mappedResource); require(hr,"Read encoded desktop frame"); }
-        Packet packet; packet.data=std::make_shared<std::vector<uint8_t>>((uint8_t*)lock.bitstreamBufferPtr,(uint8_t*)lock.bitstreamBufferPtr+lock.bitstreamSizeInBytes); packet.time=(int64_t)lock.outputTimeStamp; packet.duration=second/fps; packet.key=isKey(*packet.data);
-        api.nvEncUnlockBitstream(encoder,bitstream); api.nvEncUnmapInputResource(encoder,mapped.mappedResource); return packet;
+        if(hr!=NV_ENC_SUCCESS && hr!=NV_ENC_ERR_NEED_MORE_INPUT) {
+            api.nvEncUnmapInputResource(encoder,slot.mapped); slot.mapped=nullptr; require(hr,"Encode desktop frame");
+        }
+        ++pending;
+    }
+    void poll(const Receiver& receive,bool wait=false) {
+        while(pending) {
+            auto& slot=slots[head];
+            if(asynchronous) {
+                DWORD status=WaitForSingleObject(slot.complete,wait?10000:0);
+                if(status==WAIT_TIMEOUT && !wait) return;
+                if(status!=WAIT_OBJECT_0) throw std::runtime_error("NVIDIA encoder did not finish a queued frame");
+            }
+            NV_ENC_LOCK_BITSTREAM lock{}; lock.version=NV_ENC_LOCK_BITSTREAM_VER; lock.outputBitstream=slot.bitstream; lock.doNotWait=asynchronous?1:0;
+            auto hr=api.nvEncLockBitstream(encoder,&lock);
+            if(hr==NV_ENC_ERR_LOCK_BUSY && !wait) return;
+            require(hr,"Read encoded desktop frame");
+            Packet packet;
+            try { packet.data=std::make_shared<std::vector<uint8_t>>((uint8_t*)lock.bitstreamBufferPtr,(uint8_t*)lock.bitstreamBufferPtr+lock.bitstreamSizeInBytes); }
+            catch(...) { api.nvEncUnlockBitstream(encoder,slot.bitstream); throw; }
+            packet.time=(int64_t)lock.outputTimeStamp; packet.duration=second/fps; packet.key=isKey(*packet.data);
+            api.nvEncUnlockBitstream(encoder,slot.bitstream); api.nvEncUnmapInputResource(encoder,slot.mapped); slot.mapped=nullptr;
+            head=(head+1)%capacity; --pending; receive(std::move(packet));
+        }
+    }
+    void drain(const Receiver& receive) {
+        if(!pending) return;
+        NV_ENC_PIC_PARAMS eos{}; eos.version=NV_ENC_PIC_PARAMS_VER; eos.encodePicFlags=NV_ENC_PIC_FLAG_EOS;
+        eos.completionEvent=flushEvent;
+        if(!flushSent) { require(api.nvEncEncodePicture(encoder,&eos),"Flush NVIDIA encoder"); flushSent=true; }
+        poll(receive,true);
+        if(flushEvent && WaitForSingleObject(flushEvent,10000)!=WAIT_OBJECT_0) throw std::runtime_error("NVIDIA encoder did not finish flushing");
     }
 };
 
@@ -485,6 +601,12 @@ public:
 class Pipeline {
     Settings cfg; Receiver receiver; std::unique_ptr<Desktop> desktop; std::unique_ptr<NvEncoder> nv; std::unique_ptr<WindowsVideo> windows; std::unique_ptr<AudioMixer> mic;
     int64_t origin=0,lastSlot=-1,lastKey=-second*10; bool force=true; bool timing=false;
+    HANDLE multimediaTask=nullptr;
+    int64_t metricStart=0; uint64_t metricFrames=0;
+    double measuredFps=0;
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+    int64_t audioTicks=0,desktopTicks=0,encoderTicks=0;
+#endif
 public:
     std::wstring encoderName;
     Pipeline(const Settings& s,Receiver callback):cfg(s),receiver(std::move(callback)) {
@@ -496,19 +618,56 @@ public:
         if(!nv) { windows=std::make_unique<WindowsVideo>(); windows->init(*desktop,cfg,receiver); encoderName=L"Windows HEVC"; }
         if(cfg.microphone || cfg.systemAudio) { mic=std::make_unique<AudioMixer>(); mic->init(cfg,receiver); }
         origin=clockTime(); if(mic) mic->begin(origin); timeBeginPeriod(1); timing=true;
+        DWORD taskIndex=0;
+        multimediaTask=AvSetMmThreadCharacteristicsW(L"Capture",&taskIndex);
     }
-    ~Pipeline() { if(timing) timeEndPeriod(1); }
+    ~Pipeline() { if(multimediaTask) AvRevertMmThreadCharacteristics(multimediaTask); if(timing) timeEndPeriod(1); }
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
     void keyframe() { force=true; }
+    int64_t waitTime() const {
+        // Absolute frame slots prevent cumulative sleep/encode drift. Service
+        // audio and asynchronous encoders at least every 10 ms; retry a stalled
+        // encoder after 1 ms instead of spinning on an overdue deadline.
+        int64_t deadline=origin+((lastSlot+1)*second+cfg.fps-1)/cfg.fps;
+        return std::clamp<int64_t>(deadline-clockTime(),second/1000,second/100);
+    }
+    std::wstring frameRate() const {
+        wchar_t value[64];
+        if(measuredFps==0) swprintf_s(value,L"target %d FPS",cfg.fps);
+        else swprintf_s(value,L"%.1f/%d FPS",measuredFps,cfg.fps);
+        return value;
+    }
     void tick() {
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        int64_t entered=clockTime();
+#endif
+        if(nv) nv->poll(receiver);
         if(mic) mic->tick(); if(windows) windows->poll();
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        audioTicks+=clockTime()-entered;
+#endif
         int64_t now=clockTime()-origin,slot=now*cfg.fps/second;
-        if(slot<=lastSlot || (windows && !windows->ready())) return;
+        if(slot<=lastSlot || (nv && !nv->ready()) || (windows && !windows->ready())) return;
         if(!desktop->frame()) return;
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        int64_t frameDone=clockTime(); desktopTicks+=frameDone-origin-now;
+#endif
         int64_t pts=slot*second/cfg.fps; bool key=force || pts-lastKey>=2*second;
-        if(nv) receiver(nv->encode(pts,key)); else windows->encode(*desktop,pts,cfg.fps,key);
+        if(nv) nv->encode(*desktop,pts,key); else windows->encode(*desktop,pts,cfg.fps,key);
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        encoderTicks+=clockTime()-frameDone;
+#endif
+        ++metricFrames;
+        if(now-metricStart>=5*second) {
+            measuredFps=double(metricFrames)*second/(now-metricStart);
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+            fprintf(stderr,"Capture stage ms/frame: audio %.2f, desktop %.2f, encoder %.2f\n",double(audioTicks)/metricFrames/10000,double(desktopTicks)/metricFrames/10000,double(encoderTicks)/metricFrames/10000);
+            audioTicks=desktopTicks=encoderTicks=0;
+#endif
+            metricFrames=0; metricStart=now;
+        }
         if(key) { force=false; lastKey=pts; } lastSlot=slot;
     }
-    void finish() { if(mic) mic->finish(); if(windows) windows->drain(); }
+    void finish() { if(nv) nv->drain(receiver); if(mic) mic->finish(); if(windows) windows->drain(); }
 };
 } // namespace native

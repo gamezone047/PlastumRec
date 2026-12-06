@@ -8,7 +8,7 @@ Native Windows C++17 display recorder with a dark-gray interface, generated illu
 
 This link downloads **only the standalone application EXE** from the latest release. No source code, asset folders, or ZIP extraction is needed; the icon and artwork are built into the app. Save it in a writable folder and run it. Future versions update automatically from GitHub.
 
-[Release notes and previous versions](https://github.com/gamezone047/PlastumRec/releases)
+[Latest release notes](https://github.com/gamezone047/PlastumRec/releases)
 
 ## Standalone executable
 
@@ -43,7 +43,11 @@ Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio 
 
 Auto first tries direct NVIDIA NVENC, then Windows Media Foundation HEVC encoders. NVIDIA capture, scaling, and color conversion use GPU D3D11 textures. Windows HEVC fallback availability depends on installed Windows codecs and driver support; it uses CPU staging for encoder input. Intel, AMD, and Windows software choices are provided, but are not bundled codecs and are not guaranteed on every machine. Unsupported configurations report an error in the status line.
 
-High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately, and capture status shows the configured rate. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
+High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved capture submission rate versus the target (for example, `59.9/60 FPS`), refreshed about every five seconds. This is recorder throughput, not the game's FPS. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
+
+Capture uses deadline-based high-resolution waits and Windows multimedia scheduling. On supported NVIDIA drivers, a fixed eight-frame GPU queue lets capture continue while earlier frames encode; completed output is collected in order, and Stop drains the queue. Drivers without asynchronous support retain synchronous encoding. Cursor compositing runs on the GPU, including transparent and inverted cursors, without a desktop readback to draw the cursor. Shaders are embedded in the EXE. These changes avoid per-frame CPU waits and keep queue memory independent of session length. Submitted frames can briefly lag in the encoder under load, so a replay includes the latest completed frames.
+
+If the game stays smooth but the capture rate drops, leave GPU headroom by limiting the game's frame rate or reducing its graphics load. A fully occupied GPU can still delay desktop capture and encoding; selecting 60 FPS cannot guarantee 60 captured frames per second. During testing, capture returned to 60 FPS when the busy game was minimized. This does not establish that every long-session stutter has the same cause.
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
@@ -107,7 +111,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.4.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.5.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -128,3 +132,12 @@ Drafts, prereleases, equal versions, and downgrades are ignored. Keep version ta
 - Hidden-control tests verified no Apply button, editable settings during capture, immediate dropdown/checkbox application, debounced typed values, settings persistence, and invalid partial edits retaining the last valid values.
 - Active capture test switched 60 FPS with audio to 30 FPS without audio; the old file finalized and recording continued in a new file.
 - Replay-duration changes preserve the current history rather than restarting the buffer.
+
+### v1.5.0 checks
+
+- GPU cursor rendering was compared pixel-by-pixel with GDI on synthetic textures: arrow, I-beam, inverted monochrome cursor, and clipping at screen edges.
+- Replay saves, non-overlapping source intervals, Stop/draining, manual recording, live audio/FPS changes, and live mode switches passed integration tests. Saved outputs fully decoded as HEVC MP4, with AAC present or absent as configured.
+- A repeatable bounded-memory soak is available as `build\EngineSmoke.exe G:\Codex\Temp\plastumrec-soak 180` after `scripts\build-smoke.ps1`. It uses 1080p60 NVENC, system audio on, microphone off, a 30-second ring, periodic process-resource measurements and two replay exports. The optional final argument is real elapsed seconds, not an accelerated clock.
+- The three-minute final soak passed and both roughly 29.6-second replays fully decoded with AAC audio. Private process memory was about 229 MiB at the end, and GDI object count stayed at four. Under concurrent gameplay load, these clips averaged about 44 and 51 FPS, so this is not a claim of sustained 60 FPS on a saturated GPU.
+- Profiling found substantial synchronous encoder and cursor waits under gameplay GPU load. Queued encoding and GPU cursor compositing removed those per-frame CPU waits. Near-full GPU utilization still reduced throughput; the low-load comparison reached 60 FPS. These tests are not a two-hour gameplay reproduction, and the original reported clip was unavailable.
+- Cursor shader bytecode is checked in and embedded. After editing `src/cursor.hlsl`, regenerate it with `scripts\build-cursor-shaders.ps1` using the Windows SDK.

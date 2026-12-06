@@ -4,8 +4,27 @@
 #include "fps_overlay.hpp"
 
 struct Command { int action; Settings cfg; };
+// Interruptible high-resolution pacing, with a fallback for older Windows.
+// Commands always wake the worker immediately; no permanent 1 ms polling loop.
+class CaptureWake {
+    HANDLE command=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x2,TIMER_ALL_ACCESS);
+public:
+    CaptureWake() {
+        if(!command) { if(timer) CloseHandle(timer); throw std::runtime_error("Cannot create recording wake event"); }
+        if(!timer) timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
+    }
+    ~CaptureWake() { if(timer) CloseHandle(timer); CloseHandle(command); }
+    void signal() { SetEvent(command); }
+    void wait(int64_t ticks) {
+        LARGE_INTEGER due{}; due.QuadPart=-ticks;
+        if(timer && SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) {
+            HANDLE handles[]{command,timer}; WaitForMultipleObjects(2,handles,FALSE,INFINITE);
+        } else WaitForSingleObject(command,DWORD((ticks+9999)/10000));
+    }
+};
 class Engine {
-    std::mutex mutex; std::condition_variable cv; std::deque<Command> queue; std::thread worker;
+    std::mutex mutex; std::deque<Command> queue; CaptureWake wake; std::thread worker;
     Settings cfg; std::unique_ptr<native::Pipeline> capture; std::unique_ptr<native::Mp4> recordingFile;
     std::deque<native::Packet> video,audio;
     bool replay=false,recording=false,waitingKey=false,ramLimited=false;
@@ -26,7 +45,7 @@ class Engine {
     }
     std::wstring state() const {
         auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Record":L"Replay stopped - Save replay or Record again"):L"Ready");
-        if(capture) s+=L" | "+capture->encoderName+L" | "+std::to_wstring(cfg.fps)+L" FPS";
+        if(capture) s+=L" | "+capture->encoderName+L" | "+capture->frameRate();
         s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
@@ -135,7 +154,12 @@ class Engine {
         bool quit=false,exitFailed=false; int64_t lastStatus=0;
         while(!quit) {
             Command c{}; bool has=false;
-            { std::unique_lock<std::mutex> lock(mutex); cv.wait_for(lock,capture?1ms:100ms,[&]{return !queue.empty();}); if(!queue.empty()) { c=queue.front(); queue.pop_front(); has=true; } }
+            { std::lock_guard<std::mutex> lock(mutex); if(!queue.empty()) { c=queue.front(); queue.pop_front(); has=true; } }
+            if(!has) {
+                wake.wait(capture?capture->waitTime():native::second/10);
+                std::lock_guard<std::mutex> lock(mutex);
+                if(!queue.empty()) { c=queue.front(); queue.pop_front(); has=true; }
+            }
             try {
                 if(has && c.action==-1) {
                     quit=true;
@@ -175,5 +199,5 @@ class Engine {
 public:
     Engine(Settings s):cfg(std::move(s)) { worker=std::thread([this]{run();}); }
     ~Engine() { if(worker.joinable()) worker.join(); }
-    void send(int action,Settings s={}) { { std::lock_guard<std::mutex> lock(mutex); queue.push_back({action,std::move(s)}); } cv.notify_one(); }
+    void send(int action,Settings s={}) { { std::lock_guard<std::mutex> lock(mutex); queue.push_back({action,std::move(s)}); } wake.signal(); }
 };
