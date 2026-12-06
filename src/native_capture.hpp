@@ -27,6 +27,7 @@
 #include <cstring>
 #include <cmath>
 #include "../third_party/nvEncodeAPI.h"
+#include "graphics_capture.hpp"
 #pragma warning(push)
 #pragma warning(disable:4244 4267 4100 4101 4310 4018 4706 4996 4456 4457 4458 4505)
 #pragma push_macro("ERROR")
@@ -169,8 +170,9 @@ public:
 
 #include "gpu_cursor.hpp"
 
-// GPU desktop duplication and hardware video-processor scaling/conversion.
+// Windows Graphics Capture with a Desktop Duplication compatibility fallback.
 class Desktop {
+    GraphicsCapture graphics;
     ComPtr<IDXGIOutputDuplication> duplication;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> raw, cursor;
@@ -183,11 +185,15 @@ class Desktop {
     ComPtr<ID3D11ShaderResourceView> rawView;
     ComPtr<ID3D11RenderTargetView> cursorTarget;
     GpuCursor pointer;
-    UINT sourceWidth=0,sourceHeight=0;
+    UINT sourceWidth=0,sourceHeight=0,frameNumber=0;
     ComPtr<IDXGIDevice> schedulingDevice;
     INT originalGpuPriority=0;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
-    RECT desktop{}; bool haveFrame=false,ownsFrame=false;
+    RECT desktop{}; bool haveFrame=false,ownsFrame=false,freshFrame=false;
+    uint64_t freshFrames=0;
+#ifdef PLASTUMREC_TEST_PATTERN
+    bool synthetic=false;
+#endif
 public:
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11Texture2D> output;
@@ -199,10 +205,18 @@ public:
         schedulingDevice=dxgi; dxgi->GetGPUThreadPriority(&originalGpuPriority);
         ComPtr<IDXGIOutput> out; check(adapter->EnumOutputs(cfg.display,&out),"Selected display is unavailable");
         DXGI_OUTPUT_DESC od{}; check(out->GetDesc(&od),"Read display dimensions"); desktop=od.DesktopCoordinates;
-        ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable"); check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
-        DXGI_OUTDUPL_DESC description; duplication->GetDesc(&description);
-        if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED) throw std::runtime_error("Rotated displays are not supported by this native capture path.");
-        UINT sourceW=description.ModeDesc.Width,sourceH=description.ModeDesc.Height;
+        UINT sourceW=desktop.right-desktop.left,sourceH=desktop.bottom-desktop.top;
+#ifndef PLASTUMREC_TEST_LEGACY
+        graphics.start(dxgi.Get(),od.Monitor);
+#endif
+        if(!graphics.active()) {
+            ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
+            check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
+            DXGI_OUTDUPL_DESC description; duplication->GetDesc(&description);
+            if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
+                throw std::runtime_error("Rotated displays require Windows Graphics Capture support.");
+            sourceW=description.ModeDesc.Width; sourceH=description.ModeDesc.Height;
+        }
         sourceWidth=sourceW; sourceHeight=sourceH;
         width=cfg.resolution?(UINT)outputWidths[cfg.resolution]:sourceW&~1u; height=cfg.resolution?(UINT)outputHeights[cfg.resolution]:sourceH&~1u;
         D3D11_TEXTURE2D_DESC td{}; td.Width=sourceW; td.Height=sourceH; td.MipLevels=1; td.ArraySize=1; td.Format=DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count=1; td.Usage=D3D11_USAGE_DEFAULT; td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
@@ -233,31 +247,60 @@ public:
         cs.Nominal_Range=D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
     }
-    ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
+    ~Desktop() { graphics.close(); if(ownsFrame) duplication->ReleaseFrame(); }
     void prioritize(bool enabled) { schedulingDevice->SetGPUThreadPriority(enabled?7:originalGpuPriority); }
+    bool fresh() const { return freshFrame; }
+#ifdef PLASTUMREC_TEST_PATTERN
+    uint64_t testFreshFrames() const { return freshFrames; }
+    RECT testBounds() const { return desktop; }
+    void testFrame(unsigned index) {
+        uint32_t color=(index&1)?0xffffffffu:0xff000000u;
+        std::vector<uint32_t> pixels(size_t(sourceWidth)*sourceHeight,color);
+        context->UpdateSubresource(raw.Get(),0,nullptr,pixels.data(),sourceWidth*4,0);
+        synthetic=haveFrame=true;
+    }
+#endif
     bool frame() {
+        freshFrame=false;
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         int64_t profileStart=clockTime(),profileAcquired=0,profileCursor=0;
         static int64_t copyTicks=0,cursorTicks=0,scaleTicks=0;
         static unsigned profileCount=0,visibleCount=0;
 #endif
+#ifdef PLASTUMREC_TEST_PATTERN
+        if(!synthetic) {
+#endif
         // Keep ownership between captures: releasing early makes DXGI copy every
         // intervening desktop update, even though we only need the latest one.
         if(ownsFrame) { ownsFrame=false; check(duplication->ReleaseFrame(),"Release desktop frame"); }
-        DXGI_OUTDUPL_FRAME_INFO info{}; ComPtr<IDXGIResource> acquired;
-        HRESULT hr=duplication->AcquireNextFrame(0,&info,&acquired);
-        if(SUCCEEDED(hr)) {
-            ownsFrame=true;
-            ComPtr<ID3D11Texture2D> texture; hr=acquired.As(&texture);
-            if(SUCCEEDED(hr)) { context->CopyResource(raw.Get(),texture.Get()); haveFrame=true; }
-            check(hr,"Read desktop texture");
-        } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
+        if(duplication) {
+            DXGI_OUTDUPL_FRAME_INFO info{}; ComPtr<IDXGIResource> acquired;
+            HRESULT hr=duplication->AcquireNextFrame(0,&info,&acquired);
+            if(SUCCEEDED(hr)) {
+                ownsFrame=true;
+                freshFrame=info.LastPresentTime.QuadPart!=0;
+                ComPtr<ID3D11Texture2D> texture; check(acquired.As(&texture),"Read desktop texture");
+                context->CopyResource(raw.Get(),texture.Get()); haveFrame=true;
+            } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
+        } else {
+            freshFrame=graphics.copyLatest(context.Get(),raw.Get());
+            // Reuse the converted image instead of scaling a stale desktop again.
+            if(!freshFrame) return haveFrame;
+            haveFrame=true;
+        }
+#ifdef PLASTUMREC_TEST_PATTERN
+        } else freshFrame=true;
+#endif
         if(!haveFrame) return false;
+        if(freshFrame) ++freshFrames;
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         profileAcquired=clockTime();
 #endif
         CURSORINFO ci{sizeof(ci)};
-        bool showCursor=GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
+        bool showCursor=duplication && GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
+#ifdef PLASTUMREC_TEST_PATTERN
+        if(synthetic) showCursor=false;
+#endif
         if(showCursor) {
 #ifdef PLASTUMREC_CAPTURE_PROFILE
             ++visibleCount;
@@ -268,8 +311,8 @@ public:
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         profileCursor=clockTime();
 #endif
-        D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.pInputSurface=showCursor?inputView.Get():rawInputView.Get();
-        check(videoContext->VideoProcessorBlt(processor.Get(),outputView.Get(),0,1,&stream),"Scale desktop frame on GPU");
+        D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.InputFrameOrField=frameNumber; stream.pInputSurface=showCursor?inputView.Get():rawInputView.Get();
+        check(videoContext->VideoProcessorBlt(processor.Get(),outputView.Get(),frameNumber++,1,&stream),"Scale desktop frame on GPU");
         context->Flush();
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         copyTicks+=profileAcquired-profileStart; cursorTicks+=profileCursor-profileAcquired; scaleTicks+=clockTime()-profileCursor;
@@ -654,8 +697,8 @@ class Pipeline {
     Settings cfg; Receiver receiver; std::unique_ptr<Desktop> desktop; std::unique_ptr<NvEncoder> nv; std::unique_ptr<WindowsVideo> windows; std::unique_ptr<AudioMixer> mic;
     int64_t origin=0,lastSlot=-1,lastKey=-second*10; bool force=true; bool timing=false;
     HANDLE multimediaTask=nullptr;
-    int64_t metricStart=0; uint64_t metricFrames=0;
-    double measuredFps=0;
+    int64_t metricStart=0; uint64_t metricFrames=0,metricFresh=0;
+    double measuredFps=0,measuredFresh=0;
 #ifdef PLASTUMREC_CAPTURE_PROFILE
     int64_t audioTicks=0,desktopTicks=0,encoderTicks=0;
     uint64_t wakeCount=0,slotSkips=0,queueSkips=0;
@@ -694,9 +737,9 @@ public:
         return std::clamp<int64_t>(deadline-clockTime(),second/1000,second/100);
     }
     std::wstring frameRate() const {
-        wchar_t value[64];
+        wchar_t value[96];
         if(measuredFps==0) swprintf_s(value,L"target %d FPS",cfg.fps);
-        else swprintf_s(value,L"%.1f/%d FPS",measuredFps,cfg.fps);
+        else swprintf_s(value,L"%.1f/%d FPS; %.1f fresh",measuredFps,cfg.fps,measuredFresh);
         return value;
     }
     void tick() {
@@ -732,15 +775,17 @@ public:
         encoderTicks+=clockTime()-frameDone;
 #endif
         ++metricFrames;
+        if(desktop->fresh()) ++metricFresh;
         if(now-metricStart>=5*second) {
             measuredFps=double(metricFrames)*second/(now-metricStart);
+            measuredFresh=double(metricFresh)*second/(now-metricStart);
 #ifdef PLASTUMREC_CAPTURE_PROFILE
             fprintf(stderr,"Capture stage ms/frame: audio %.2f, desktop %.2f, encoder %.2f\n",double(audioTicks)/metricFrames/10000,double(desktopTicks)/metricFrames/10000,double(encoderTicks)/metricFrames/10000);
             fprintf(stderr,"Pacing: wakes %llu, early %llu, queue-full %llu, max tick gap %.2f ms\n",wakeCount,slotSkips,queueSkips,double(maxTickGap)/10000);
             wakeCount=slotSkips=queueSkips=0; maxTickGap=0;
             audioTicks=desktopTicks=encoderTicks=0;
 #endif
-            metricFrames=0; metricStart=now;
+            metricFrames=metricFresh=0; metricStart=now;
         }
         if(key) { force=false; lastKey=pts; } lastSlot=slot;
     }

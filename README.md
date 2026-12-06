@@ -45,11 +45,11 @@ Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio 
 
 Auto first tries direct NVIDIA NVENC, then Windows Media Foundation HEVC encoders. NVIDIA capture, scaling, and color conversion use GPU D3D11 textures. Windows HEVC fallback availability depends on installed Windows codecs and driver support; it uses CPU staging for encoder input. Intel, AMD, and Windows software choices are provided, but are not bundled codecs and are not guaranteed on every machine. Unsupported configurations report an error in the status line.
 
-High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved capture submission rate versus the target (for example, `59.9/60 FPS`), refreshed about every five seconds. This is recorder throughput, not the game's FPS. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
+High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved submission rate, target, and new capture-frame delivery rate (for example, `60.0/60 FPS; 59.8 fresh`), refreshed about every five seconds. A large difference indicates that encoded frames are repeating the last available capture image. Fresh counts newly delivered capture frames, not a pixel-change analysis or the game's FPS; static scenes and the desktop compositor can also affect it. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
 
-Capture uses deadline-based high-resolution waits and Windows multimedia scheduling. On supported NVIDIA drivers, a fixed eight-frame GPU queue lets capture continue while earlier frames encode; completed output is collected in order, and Stop drains the queue. Drivers without asynchronous support retain synchronous encoding. Cursor compositing runs on the GPU, including transparent and inverted cursors, without a desktop readback to draw the cursor. Shaders are embedded in the EXE. These changes avoid per-frame CPU waits and keep queue memory independent of session length. Submitted frames can briefly lag in the encoder under load, so a replay includes the latest completed frames.
+Windows Graphics Capture is the preferred monitor capture path on Windows 10 1903 or later. A fixed three-frame pool is drained to the newest available image, and buffers are released promptly. Windows may show its standard capture border while recording. Desktop Duplication is used only if the newer API cannot start; both backends are never active together. If no new image is available, the newer path reuses its converted image rather than spending GPU work scaling it again. Capture uses deadline-based high-resolution waits and Windows multimedia scheduling. On supported NVIDIA drivers, a fixed eight-frame GPU queue lets capture continue while earlier frames encode; completed output is collected in order, and Stop drains the queue. Drivers without asynchronous support retain synchronous encoding. Windows Graphics Capture includes the cursor. The compatibility path composites transparent and inverted cursors on the GPU without a desktop readback. Shaders are embedded in the EXE. These changes avoid per-frame CPU waits and keep queue memory independent of session length. Submitted frames can briefly lag in the encoder under load, so a replay includes the latest completed frames.
 
-If the game stays smooth but the capture rate drops, leave GPU headroom by limiting the game's frame rate or reducing its graphics load. A fully occupied GPU can still delay desktop capture and encoding; selecting 60 FPS cannot guarantee 60 captured frames per second. During testing, capture returned to 60 FPS when the busy game was minimized. This does not establish that every long-session stutter has the same cause.
+If the game stays smooth but the capture rate drops, leave GPU headroom by limiting the game's frame rate or reducing its graphics load. A fully occupied GPU can still delay desktop capture and encoding; selecting 60 FPS cannot guarantee 60 captured frames per second. A visible moving-counter test reproduced severe freezes at 99% GPU use even when the file reported a much higher FPS. Capping the running game at 30 FPS reduced GPU use to 21%; capture then delivered smooth counter changes and 60 encoded FPS. A 30 FPS game still contributes only 30 game images per second. The required game cap depends on available GPU headroom; 30 FPS is not an application requirement. The newer capture path improves delivery but does not guarantee smooth recording on a saturated GPU.
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
@@ -58,14 +58,14 @@ Saved replay begins on a keyframe within the requested interval. It never exceed
 ## Limitations
 
 - Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
-- Display number is the DXGI output index on the default graphics adapter, starting at zero; it can differ from Windows Settings numbering. Rotated displays and capture across additional GPU adapters are unsupported.
+- Display number is the DXGI output index on the default graphics adapter, starting at zero; it can differ from Windows Settings numbering. Capture across additional GPU adapters is unsupported. Rotated displays require the newer Windows capture path and have not been tested on rotated hardware.
 - HDR tone mapping, webcam video, region capture, and automatic Windows startup are not implemented.
 - Locked desktops, protected content, display changes, and disconnected devices can interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
 - MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
 
 ## Build
 
-Install Visual Studio / Build Tools with **Desktop development with C++** and a Windows SDK:
+Install Visual Studio / Build Tools with **Desktop development with C++** and Windows SDK 10.0.17763 or newer (including C++/WinRT headers):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
@@ -113,7 +113,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.5.1. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.6.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -152,3 +152,22 @@ Drafts, prereleases, equal versions, and downgrades are ignored. Keep version ta
 - The soak harness now defaults to production-equivalent capture code. Optional detailed profiling can be compiled with `scripts\build-smoke.ps1 -CaptureDiagnostics`; it is not present in the release EXE. Compare with `build\EngineSmoke.exe G:\Codex\Temp\priority-on 120 priority-on` or an isolated `priority-off` run. These modes use the actual saved setting and verify priority restoration on Stop.
 - Early prioritized tests reached 60 FPS with 16.7 ms frame gaps, but a repeat still had a 100 ms gap. The option is therefore opt-in, not a guarantee of sustained 60 FPS or a claim that the original two-hour issue is fully resolved.
 - Final production-equivalent prioritized clips averaged 57.6 and 59.0 FPS, with maximum frame gaps of 83.3 and 50 ms. They decoded successfully, but did not satisfy the strict 60 FPS / 25 ms smoothness gate. Live-toggle, Stop, exception and failed-startup priority restoration tests passed. This release adds the optional mode; it is not presented as a complete stutter fix.
+
+### v1.6.0 checks
+
+- Reproduced the reported visual stutter using an independently painted on-screen counter. The saturated-GPU baseline encoded 122 frames in six seconds but showed only 23 different counter values. This would not be caught by container FPS or successful decoding alone.
+- Added `DesktopMotion.exe` and `tests/verify_motion.py` to check decoded counter changes and maximum image holds; `DesktopMotionLegacy.exe` exercises the compatibility backend. The fixture is a small, nonactivating topmost window shown for six seconds. Its paint count is not a DWM presentation count.
+- Final preferred-path motion check: 360 encoded frames, 221 distinct counter values, longest unchanged counter three frames. The original bad clip failed the same checker. The compatibility path delivered about 30 fresh frames/sec with the 30 FPS game cap (174 distinct counter values, longest hold four frames), so its motion check used a 150-change threshold instead of the preferred path's 180-change threshold.
+- Added `MotionTest.exe` to feed 120 alternating black/white pictures through the production GPU scaler and NVENC; every decoded picture passed in order.
+- New Windows capture path, fixed pool, no simultaneous legacy session, cached conversion on missing frames, and monotonically increasing video-processor frame indices.
+- With GPU headroom, verified live settings/audio changes, replay arming, non-overlapping saves, Stop/start cleanup, recording priority restoration, and hidden UI/updater contracts. Disabled microphone was tested with an invalid input ID.
+- A three-minute 1080p60 replay soak with system audio passed. Both saved clips decoded at 60 FPS with a maximum packet gap of 16.667 ms. Private memory settled near 263–265 MiB, handles fell to 517, and GDI objects stayed at four. A short soak and motion checks do not replace a two-hour gameplay reproduction. Full-GPU saturation remains a practical limit; keep a game frame cap that leaves room for capture.
+
+Example content checks (development-only FFmpeg and Python 3; no dependencies added to the application):
+
+```powershell
+.\build\DesktopMotion.exe G:\Codex\Temp\motion.mp4
+py -3 .\tests\verify_motion.py G:\Codex\Temp\motion.mp4 --ffmpeg G:\Codex\Temp\plastumrec-test-tools\ffmpeg.exe
+.\build\MotionTest.exe G:\Codex\Temp\alternating.mp4
+py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating --ffmpeg G:\Codex\Temp\plastumrec-test-tools\ffmpeg.exe
+```
