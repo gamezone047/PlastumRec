@@ -38,7 +38,7 @@ fs::path appDir, configPath;
 HFONT uiFont{}, titleFont{};
 HBRUSH darkBackground=CreateSolidBrush(RGB(30,31,34)), darkField=CreateSolidBrush(RGB(45,47,51));
 bool shuttingDown=false;
-bool captureActive=false, bufferAvailable=false, commandPending=false;
+bool captureActive=false, bufferAvailable=false, commandPending=false, settingsPending=false;
 std::future<updater::Result> updateCheck;
 updater::Result readyUpdate;
 ULONGLONG nextUpdateCheck=0;
@@ -160,10 +160,16 @@ Settings readSettings() {
     return next;
 }
 void applySettings(bool sendToEngine=true) {
+    KillTimer(windowHandle,2); settingsPending=false;
     Settings next=readSettings();
     fs::create_directories(next.folder);
     if(!registerKeys(next)) { registerKeys(settings); throw std::runtime_error("Hotkeys are blank, duplicated, or used by another app. Choose other keys."); }
     settings=next; saveSettings(); fpsOverlay::position(settings.display); if(sendToEngine) { commandPending=true; engine->send(APPLY,settings); }
+}
+void autoApplySettings() {
+    if(!engine || shuttingDown) return;
+    try { applySettings(); }
+    catch(const std::exception& e) { setText(STATUS,L"Settings not changed: "+wide(e.what())); }
 }
 void browse() {
     IFileDialog* dialog=nullptr;
@@ -202,7 +208,7 @@ void createUI() {
     control(L"BUTTON",L"Browse...",BROWSE,486,479,94,30,WS_TABSTOP|BS_OWNERDRAW);
     label(L"GLOBAL HOTKEYS",24,531); label(L"Record",24,559,160); label(L"Stop",214,559,160); label(L"Save replay",404,559,160);
     for(int i=0;i<3;++i) { auto h=control(HOTKEY_CLASSW,L"",HKREC+i,24+i*190,584,176,30,WS_TABSTOP|WS_BORDER); SendMessageW(h,HKM_SETHOTKEY,settings.keys[i],0); }
-    control(L"BUTTON",L"Apply settings",APPLY,24,636,174,36,WS_TABSTOP|BS_OWNERDRAW); control(L"BUTTON",L"Open save folder",OPEN,210,636,174,36,WS_TABSTOP|BS_OWNERDRAW);
+    control(L"STATIC",L"Settings apply automatically",0,24,636,174,40); control(L"BUTTON",L"Open save folder",OPEN,210,636,174,36,WS_TABSTOP|BS_OWNERDRAW);
     control(L"BUTTON",L"About",ABOUT,396,636,184,36,WS_TABSTOP|BS_OWNERDRAW);
     control(L"BUTTON",L"Check updates",CHECKUPDATE,396,684,184,30,WS_TABSTOP|BS_OWNERDRAW);
     control(L"STATIC",(L"v"+updater::widen(PLASTUMREC_VERSION)+L" - Automatic updates on").c_str(),UPDATESTATUS,24,688,364,30,SS_LEFTNOWORDWRAP|SS_ENDELLIPSIS);
@@ -232,7 +238,16 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(shuttingDown) return 0;
             int id=msg==WM_HOTKEY?(wp==1?RECORD:wp==2?STOP:SAVE):LOWORD(wp);
             if(msg==WM_HOTKEY && !IsWindowEnabled(GetDlgItem(h,id))) return 0;
-            if(id==MICROPHONE) { EnableWindow(GetDlgItem(h,MICDEVICE),SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty()); return 0; }
+            if(msg==WM_COMMAND && engine) {
+                UINT event=HIWORD(wp);
+                bool instant=(id==MICROPHONE || id==SYSTEMAUDIO) && event==BN_CLICKED;
+                instant=instant || ((id==FPS || id==QUALITY || id==ENCODER || id==RESOLUTION || id==MICDEVICE) && event==CBN_SELCHANGE);
+                if(id==MICROPHONE && event==BN_CLICKED) EnableWindow(GetDlgItem(h,MICDEVICE),SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty());
+                if(instant) { autoApplySettings(); return 0; }
+                if((id==DURATION || id==DISPLAY || id==FOLDER || id==HKREC || id==HKSTOP || id==HKSAVE) && event==EN_CHANGE) {
+                    settingsPending=true; SetTimer(h,2,500,nullptr); return 0;
+                }
+            }
             if(id==CHECKUPDATE) { nextUpdateCheck=0; pollUpdates(); return 0; }
             if(id==ABOUT) {
                 auto resource=FindResourceW(nullptr,MAKEINTRESOURCEW(204),RT_RCDATA);
@@ -242,9 +257,9 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             }
             if(id==RECORD || id==STOP || id==SAVE || id==REPLAY) {
                 if(id==RECORD) applySettings(false);
-                for(int button:{RECORD,STOP,SAVE,REPLAY,APPLY,BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,button),FALSE);
+                for(int button:{RECORD,STOP,SAVE,REPLAY,BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,button),FALSE);
                 commandPending=true; engine->send(id,id==RECORD?settings:Settings{}); setText(STATUS,L"Working...");
-            } else if(id==APPLY) applySettings(); else if(id==BROWSE) browse(); else if(id==OPEN) { fs::create_directories(settings.folder); ShellExecuteW(h,L"open",settings.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); }
+            } else if(id==BROWSE) browse(); else if(id==OPEN) { fs::create_directories(settings.folder); ShellExecuteW(h,L"open",settings.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); }
             return 0;
         }
         if(msg==WM_UPDATE) {
@@ -252,14 +267,15 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             captureActive=u->recording; bufferAvailable=u->buffered; commandPending=false;
             fpsOverlay::tick(captureActive);
             if(!shuttingDown) {
-                EnableWindow(GetDlgItem(h,RECORD),!u->recording&&!u->busy); EnableWindow(GetDlgItem(h,STOP),u->recording&&!u->busy); EnableWindow(GetDlgItem(h,SAVE),u->replay&&u->buffered&&!u->busy); EnableWindow(GetDlgItem(h,REPLAY),!u->recording&&!u->busy);
+                EnableWindow(GetDlgItem(h,RECORD),!u->recording&&!u->busy); EnableWindow(GetDlgItem(h,STOP),u->recording&&!u->busy); EnableWindow(GetDlgItem(h,SAVE),u->replay&&u->buffered&&!u->busy); EnableWindow(GetDlgItem(h,REPLAY),!u->busy);
                 SendDlgItemMessageW(h,REPLAY,BM_SETCHECK,u->replay?BST_CHECKED:BST_UNCHECKED,0);
-                for(int id:{APPLY,BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,id),!u->recording&&!u->busy);
-                EnableWindow(GetDlgItem(h,MICDEVICE),!u->recording&&!u->busy&&SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty());
+                for(int id:{BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,id),!u->busy);
+                EnableWindow(GetDlgItem(h,MICDEVICE),!u->busy&&SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty());
             } return 0;
         }
+        if(msg==WM_TIMER && wp==2) { KillTimer(h,2); settingsPending=false; autoApplySettings(); return 0; }
         if(msg==WM_TIMER && wp==1) { fpsOverlay::tick(captureActive); pollUpdates(); return 0; }
-        if(msg==WM_CLOSE) { if(!shuttingDown) { shuttingDown=true; EnableWindow(h,FALSE); setText(STATUS,L"Finishing recordings before closing..."); engine->send(-1); } return 0; }
+        if(msg==WM_CLOSE) { if(!shuttingDown) { if(settingsPending) { try { applySettings(false); } catch(...) {} } KillTimer(h,2); shuttingDown=true; EnableWindow(h,FALSE); setText(STATUS,L"Finishing recordings before closing..."); engine->send(-1); } return 0; }
         if(msg==WM_EXITREADY) { if(wp) MessageBoxW(h,L"The requested MP4 could not be finalized. It may be incomplete. No temporary or recovery files were created.",L"Recording needs recovery",MB_OK|MB_ICONWARNING); DestroyWindow(h); return 0; }
         if(msg==WM_DESTROY) { for(int i=1;i<=3;++i) UnregisterHotKey(h,i); PostQuitMessage(0); return 0; }
     } catch(const std::exception& e) { MessageBoxW(h,wide(e.what()).c_str(),L"PlastumRec",MB_OK|MB_ICONERROR); }
@@ -273,7 +289,7 @@ void pollUpdates() {
         EnableWindow(GetDlgItem(windowHandle,CHECKUPDATE),TRUE);
     }
     if(!readyUpdate.path.empty()) {
-        if(captureActive || bufferAvailable || commandPending) {
+        if(captureActive || bufferAvailable || commandPending || settingsPending) {
             setText(UPDATESTATUS,L"Update ready; waiting for idle recorder."); return;
         }
         if(updater::beginInstall(readyUpdate,updater::executable())) {

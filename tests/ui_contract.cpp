@@ -16,8 +16,10 @@ int wmain() {
         require(SendDlgItemMessageW(h,SYSTEMAUDIO,BM_GETCHECK,0,0)==BST_CHECKED,"System audio checkbox not selected");
         for(int i=0;i<3;++i) require(SendDlgItemMessageW(h,HKREC+i,HKM_GETHOTKEY,0,0)==MAKEWORD(VK_F9+i,0),"Wrong default hotkey");
         require(!IsWindowEnabled(GetDlgItem(h,SAVE)),"Save enabled at startup");
+        require(GetDlgItem(h,APPLY)==nullptr,"Apply button still exists");
         SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Manual recording",true,false,false,true});
         require(!IsWindowEnabled(GetDlgItem(h,SAVE)),"Save enabled during non-replay recording");
+        for(int id:{REPLAY,FPS,RESOLUTION,MICROPHONE,SYSTEMAUDIO,DURATION,FOLDER}) require(IsWindowEnabled(GetDlgItem(h,id)),"Live setting control disabled during capture");
         SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Replay recording",true,true,false,true});
         require(IsWindowEnabled(GetDlgItem(h,SAVE)),"Save unavailable during replay");
         SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Replay stopped",false,true,false,true});
@@ -39,7 +41,22 @@ int wmain() {
         require(!IsWindowVisible(fpsOverlay::window),"Recording indicator visible while idle");
         fpsOverlay::tick(true); require(IsWindowVisible(fpsOverlay::window),"Recording indicator absent while recording");
         fpsOverlay::tick(false); require(!IsWindowVisible(fpsOverlay::window),"Recording indicator remains visible after Stop");
-        fpsOverlay::destroy(); DestroyWindow(h); CoUninitialize();
+        fpsOverlay::destroy();
+        configPath=L"G:\\Codex\\Temp\\plastumrec-v140-ui.ini";
+        engine=std::make_unique<Engine>(fresh);
+        for(int i=0;i<3;++i) SendDlgItemMessageW(h,HKREC+i,HKM_SETHOTKEY,MAKEWORD(VK_F21+i,HOTKEYF_CONTROL|HOTKEYF_ALT|HOTKEYF_SHIFT),0);
+        SendDlgItemMessageW(h,FPS,CB_SETCURSEL,0,0);
+        SendMessageW(h,WM_COMMAND,MAKEWPARAM(FPS,CBN_SELCHANGE),(LPARAM)GetDlgItem(h,FPS));
+        require(settings.fps==24,"Combo change did not automatically apply");
+        SendDlgItemMessageW(h,SYSTEMAUDIO,BM_SETCHECK,BST_UNCHECKED,0);
+        SendMessageW(h,WM_COMMAND,MAKEWPARAM(SYSTEMAUDIO,BN_CLICKED),(LPARAM)GetDlgItem(h,SYSTEMAUDIO));
+        require(!settings.systemAudio,"Audio checkbox did not automatically apply");
+        SetDlgItemTextW(h,DURATION,L"15");
+        SendMessageW(h,WM_TIMER,2,0);
+        require(settings.seconds==15 && GetPrivateProfileIntW(L"Settings",L"Seconds",0,configPath.c_str())==15,"Debounced field did not persist");
+        SetDlgItemTextW(h,DURATION,L""); SendMessageW(h,WM_TIMER,2,0);
+        require(settings.seconds==15,"Invalid partial edit changed active settings");
+        engine->send(-1); engine.reset(); DestroyWindow(h); CoUninitialize();
         std::cout<<"UI contract passed: fresh 60 FPS/mic-off settings, rec visibility, F-key defaults and replay controls\n"; return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<std::endl;return 1;}
 }

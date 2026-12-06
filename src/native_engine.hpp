@@ -73,12 +73,12 @@ class Engine {
         if(capture) { capture->finish(); capture.reset(); }
         if(!keepBuffer) { video.clear(); audio.clear(); bufferedBytes=0; }
     }
-    void stopRecording() {
+    void stopRecording(bool quiet=false) {
         if(!recording) return;
         endCapture(replay);
         if(recordingFile) { recordingFile->finish(); recordingFile.reset(); }
         bool hadFrame=!waitingKey; waitingKey=false; recording=false;
-        publish(replay?state():hadFrame?L"Saved "+recordingPath.filename().wstring()+L" | "+state():L"Recording stopped before a frame was available.");
+        if(!quiet) publish(replay?state():hadFrame?L"Saved "+recordingPath.filename().wstring()+L" | "+state():L"Recording stopped before a frame was available.");
     }
     void saveReplay() {
         if(!replay) throw std::runtime_error("Enable replay mode before saving replay.");
@@ -103,10 +103,25 @@ class Engine {
         publish(L"Saving replay from memory...");
     }
     void handle(const Command& c) {
-        if(c.action==APPLY) { if(capture) throw std::runtime_error("Stop capture before changing settings."); cfg=c.cfg; ++generation; replayFloor=0; video.clear(); audio.clear(); bufferedBytes=0; publish(L"Settings applied. Press Record to start capture."); }
+        if(c.action==APPLY) {
+            bool restart=cfg.fps!=c.cfg.fps || cfg.resolution!=c.cfg.resolution || cfg.display!=c.cfg.display || cfg.quality!=c.cfg.quality || cfg.encoder!=c.cfg.encoder || cfg.microphone!=c.cfg.microphone || cfg.systemAudio!=c.cfg.systemAudio || ((cfg.microphone || c.cfg.microphone) && cfg.micId!=c.cfg.micId);
+            bool resume=recording;
+            if(restart && recording) stopRecording(true);
+            cfg=c.cfg;
+            if(restart) {
+                ++generation; replayFloor=0; video.clear(); audio.clear(); bufferedBytes=0;
+                if(resume) {
+                    startCapture();
+                    if(!replay) { recordingPath=outputPath(L"Recording"); waitingKey=true; }
+                    recording=true; capture->keyframe();
+                }
+            } else trim();
+            publish(restart && resume?(replay?L"Live settings applied - replay buffer restarted | ":L"Live settings applied - continuing in a new MP4 | ")+state():L"Settings saved automatically | "+state());
+        }
         else if(c.action==REPLAY) {
-            if(recording) throw std::runtime_error("Stop capture before changing replay mode.");
-            replay=!replay; ++generation; replayFloor=0; video.clear(); audio.clear(); bufferedBytes=0; publish(state());
+            bool resume=recording; if(resume) stopRecording(true);
+            replay=!replay; ++generation; replayFloor=0; video.clear(); audio.clear(); bufferedBytes=0;
+            if(resume) handle(Command{RECORD,cfg}); else publish(state());
         } else if(c.action==RECORD && !recording) {
             if(!c.cfg.folder.empty()) cfg=c.cfg;
             startCapture();

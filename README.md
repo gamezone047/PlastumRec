@@ -27,7 +27,7 @@ Keep the executable in a writable folder to save settings and install updates. R
 2. Choose display, resolution, FPS, video quality, and encoder. Defaults are Native resolution, 30 FPS, Balanced quality. Presets include 720p, 1080p, 1440p, and 4K; rates are 24, 30, 60, and 120 FPS.
 3. **Include system audio** is enabled by default and captures the default Windows playback device. Optionally enable **Include microphone audio** and select an input. It is off by default. Windows' default communications input is listed first when available.
 4. Set replay length in seconds: `120` means two minutes. Range: 4–3600 seconds.
-5. **Record** automatically reads and saves the currently visible settings; you do not need to press Apply first. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. Each successful save consumes that footage: the next clip begins after the previous saved clip, with no overlapping source frames. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
+5. Settings apply and save automatically: dropdowns and audio toggles immediately, typed values after a 500 ms pause. There is no Apply button. **Record** also reads the current controls before starting. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. Each successful save consumes that footage: the next clip begins after the previous saved clip, with no overlapping source frames. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
 
 | Action | Default global shortcut |
 |---|---|
@@ -35,7 +35,7 @@ Keep the executable in a writable folder to save settings and install updates. R
 | Stop recording | F10 |
 | Save replay | F11 |
 
-The old Ctrl+Shift+F9/F10/F11 defaults migrate to F9/F10/F11 on upgrade; custom shortcuts are preserved. Click a shortcut field, press a new combination, then Apply. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Stop capture before changing settings. Applying settings or changing replay mode discards the paused buffer. Save it first if wanted. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
+The old Ctrl+Shift+F9/F10/F11 defaults migrate to F9/F10/F11 on upgrade; custom shortcuts are preserved. Click a shortcut field and press a new combination; it saves automatically. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Settings stay editable during capture, including replay mode. Switching between normal and replay capture finalizes any manual file and starts fresh in the selected mode. Changing display, resolution, FPS, quality, encoder, or audio safely finalizes the current manual MP4 and continues in a new file, or restarts the replay buffer. These changes can cause a brief capture gap. Save wanted replay footage before making those changes. Replay-length changes trim the existing history without restarting; hotkeys and destination apply without interrupting capture. A new destination affects subsequently created files, not a file already recording. Invalid partial text edits leave the last valid settings active and show a status message. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
 
 ## Encoding and memory
 
@@ -107,7 +107,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.3.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.4.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -122,3 +122,9 @@ Drafts, prereleases, equal versions, and downgrades are ignored. Keep version ta
 - Captured using a deliberately invalid microphone ID with microphone disabled, verifying that disabled input is not opened.
 - Checked the red recording indicator is hidden while idle, visible during capture, and hidden after Stop.
 - Saved two clips from one continuous capture and verified their original source timestamp intervals do not overlap; a repeated save of consumed paused footage was rejected.
+
+### v1.4.0 checks
+
+- Hidden-control tests verified no Apply button, editable settings during capture, immediate dropdown/checkbox application, debounced typed values, settings persistence, and invalid partial edits retaining the last valid values.
+- Active capture test switched 60 FPS with audio to 30 FPS without audio; the old file finalized and recording continued in a new file.
+- Replay-duration changes preserve the current history rather than restarting the buffer.
