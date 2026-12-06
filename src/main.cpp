@@ -181,15 +181,32 @@ void browse() {
         dialog->Release();
     }
 }
+void selectMode(bool replay) {
+    if(replay!=replayActive && !commandPending && IsWindowEnabled(GetDlgItem(windowHandle,REPLAY)))
+        SendMessageW(windowHandle,WM_COMMAND,MAKEWPARAM(REPLAY,BN_CLICKED),(LPARAM)GetDlgItem(windowHandle,REPLAY));
+}
+LRESULT CALLBACK modeSwitchProc(HWND h,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
+    if(message==WM_GETDLGCODE) return DefSubclassProc(h,message,wp,lp)|DLGC_WANTARROWS;
+    if(message==WM_KEYDOWN && (wp==VK_LEFT || wp==VK_RIGHT)) { selectMode(wp==VK_RIGHT); return 0; }
+    if(message==WM_LBUTTONDOWN || message==WM_LBUTTONDBLCLK) { SetFocus(h); SetCapture(h); SendMessageW(h,BM_SETSTATE,TRUE,0); return 0; }
+    if(message==WM_LBUTTONUP) {
+        bool held=GetCapture()==h; if(held) ReleaseCapture(); SendMessageW(h,BM_SETSTATE,FALSE,0);
+        RECT r{}; GetClientRect(h,&r); POINT point{(short)LOWORD(lp),(short)HIWORD(lp)};
+        if(held && PtInRect(&r,point)) selectMode(point.x>=(r.right-r.left)/2);
+        return 0;
+    }
+    if(message==WM_CAPTURECHANGED) SendMessageW(h,BM_SETSTATE,FALSE,0);
+    if(message==WM_NCDESTROY) RemoveWindowSubclass(h,modeSwitchProc,1);
+    return DefSubclassProc(h,message,wp,lp);
+}
 void refreshModeUI() {
-    setText(MODEBADGE,replayActive?L"REPLAY MODE":L"RECORD MODE");
+    setText(REPLAY,replayActive?L"Replay mode selected":L"Record mode selected");
     setText(RECORD,captureActive?L"■  Stop":replayActive?L"●  Start":L"●  Record");
-    SendDlgItemMessageW(windowHandle,REPLAY,BM_SETCHECK,replayActive?BST_CHECKED:BST_UNCHECKED,0);
     ShowWindow(GetDlgItem(windowHandle,SAVE),replayActive?SW_SHOW:SW_HIDE);
     SetWindowPos(GetDlgItem(windowHandle,RECORD),nullptr,24,262,replayActive?270:556,44,SWP_NOZORDER|SWP_NOACTIVATE);
     EnableWindow(GetDlgItem(windowHandle,DURATION),replayActive);
     EnableWindow(GetDlgItem(windowHandle,DURATIONLABEL),replayActive);
-    InvalidateRect(GetDlgItem(windowHandle,MODEBADGE),nullptr,TRUE);
+    InvalidateRect(GetDlgItem(windowHandle,REPLAY),nullptr,TRUE);
     InvalidateRect(GetDlgItem(windowHandle,RECORD),nullptr,TRUE);
 }
 int captureAction(int id) { return id==RECORD && captureActive?STOP:id; }
@@ -197,9 +214,8 @@ void createUI() {
     uiFont=CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
     titleFont=CreateFontW(-19,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
     control(L"STATIC",L"Plastum rec",BRAND,24,14,556,185,SS_OWNERDRAW);
-    auto mode=control(L"BUTTON",L"Reply Mode",REPLAY,24,210,270,40,WS_TABSTOP|BS_AUTOCHECKBOX);
-    SendMessageW(mode,WM_SETFONT,(WPARAM)titleFont,TRUE);
-    control(L"STATIC",L"Record mode",MODEBADGE,310,210,270,40,SS_OWNERDRAW);
+    auto mode=control(L"BUTTON",L"Record mode selected",REPLAY,24,210,556,44,WS_TABSTOP|BS_OWNERDRAW);
+    SetWindowSubclass(mode,modeSwitchProc,1,0);
     control(L"BUTTON",L"●  Record",RECORD,24,262,556,44,WS_TABSTOP|BS_OWNERDRAW);
     control(L"BUTTON",L"Save replay",SAVE,310,262,270,44,WS_TABSTOP|BS_OWNERDRAW);
     control(L"STATIC",L"Replay length (seconds)",DURATIONLABEL,24,324,270,22);
@@ -245,11 +261,24 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 wchar_t text[512]{}; if(item>=0) SendMessageW(d.hwndItem,CB_GETLBTEXT,item,(LPARAM)text);
                 RECT r=d.rcItem; r.left+=6; auto old=SelectObject(d.hDC,uiFont); DrawTextW(d.hDC,text,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS); SelectObject(d.hDC,old);
                 if(d.itemState&ODS_SELECTED) FrameRect(d.hDC,&d.rcItem,(HBRUSH)GetStockObject(GRAY_BRUSH));
-            } else if(d.CtlID==MODEBADGE) {
-                HBRUSH bg=CreateSolidBrush(replayActive?RGB(20,87,104):RGB(64,37,43)); FillRect(d.hDC,&d.rcItem,bg); DeleteObject(bg);
-                SetBkMode(d.hDC,TRANSPARENT); SetTextColor(d.hDC,replayActive?RGB(124,239,250):RGB(255,161,171));
-                auto old=SelectObject(d.hDC,titleFont); RECT r=d.rcItem;
-                DrawTextW(d.hDC,replayActive?L"REPLAY MODE":L"RECORD MODE",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE); SelectObject(d.hDC,old);
+            } else if(d.CtlID==REPLAY) {
+                FillRect(d.hDC,&d.rcItem,darkBackground);
+                auto oldPen=SelectObject(d.hDC,GetStockObject(NULL_PEN));
+                HBRUSH track=CreateSolidBrush(RGB(45,47,51)); auto oldBrush=SelectObject(d.hDC,track);
+                RoundRect(d.hDC,0,0,d.rcItem.right,d.rcItem.bottom,16,16);
+                bool disabled=(d.itemState&ODS_DISABLED)!=0;
+                int middle=d.rcItem.right/2; RECT active{replayActive?middle:4,4,replayActive?d.rcItem.right-4:middle,d.rcItem.bottom-4};
+                HBRUSH selected=CreateSolidBrush(disabled?RGB(61,64,69):replayActive?RGB(18,109,128):RGB(178,39,55));
+                SelectObject(d.hDC,selected); RoundRect(d.hDC,active.left,active.top,active.right,active.bottom,12,12);
+                SelectObject(d.hDC,oldBrush); SelectObject(d.hDC,oldPen); DeleteObject(track); DeleteObject(selected);
+                SetBkMode(d.hDC,TRANSPARENT); auto oldFont=SelectObject(d.hDC,titleFont);
+                for(int side=0;side<2;++side) {
+                    RECT r{side?middle:0,0,side?d.rcItem.right:middle,d.rcItem.bottom};
+                    SetTextColor(d.hDC,disabled?RGB(130,135,143):bool(side)==replayActive?RGB(255,255,255):RGB(166,173,184));
+                    DrawTextW(d.hDC,side?L"Replay mode":L"Record mode",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+                }
+                SelectObject(d.hDC,oldFont);
+                if(d.itemState&ODS_FOCUS) { RECT focus=d.rcItem; InflateRect(&focus,-3,-3); DrawFocusRect(d.hDC,&focus); }
             } else if(d.CtlID==BRAND) { FillRect(d.hDC,&d.rcItem,darkBackground); drawBrand(d.hDC); } else drawButton(d); return TRUE;
         }
         if(msg==WM_REPLAYSAVED) { if(!shuttingDown) saveToast::show(double(wp)/1000); return 0; }

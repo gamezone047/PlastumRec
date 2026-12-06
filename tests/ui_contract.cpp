@@ -22,7 +22,10 @@ int wmain() {
         require(h!=nullptr,"UI creation failed");
         require(settings.systemAudio,"System audio default is off");
         for(int id:{PRIORITIZE,DISPLAY,CHECKUPDATE,STOP}) require(GetDlgItem(h,id)==nullptr,"Removed control still exists");
-        require(textOf(REPLAY)==L"Reply Mode","Wrong mode checkbox label");
+        require(textOf(REPLAY)==L"Record mode selected","Wrong initial switch state");
+        require(GetDlgItem(h,MODEBADGE)==nullptr,"Old mode badge still exists");
+        require((GetWindowLongW(GetDlgItem(h,REPLAY),GWL_STYLE)&BS_TYPEMASK)==BS_OWNERDRAW,"Mode switch is still a checkbox");
+        selectMode(false); require(!commandPending,"Selecting the current mode sent a command");
         require(textOf(RECORD)==L"●  Record" && captureAction(RECORD)==RECORD,"Idle Record button is incorrect");
         require(!(GetWindowLongW(GetDlgItem(h,SAVE),GWL_STYLE)&WS_VISIBLE),"Save should be hidden in Record mode");
         startupUpdateStarted=true;
@@ -89,13 +92,18 @@ int wmain() {
         pumpUntil([]{return !captureActive && !commandPending;});
         SendMessageW(h,WM_HOTKEY,1,0); pumpUntil([]{return captureActive && !commandPending;});
         Sleep(1200); SendMessageW(h,WM_HOTKEY,1,0); pumpUntil([]{return !captureActive && !commandPending;});
-        SendMessageW(h,WM_COMMAND,MAKEWPARAM(REPLAY,BN_CLICKED),(LPARAM)GetDlgItem(h,REPLAY));
+        SendDlgItemMessageW(h,REPLAY,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(420,20));
+        SendDlgItemMessageW(h,REPLAY,WM_LBUTTONUP,0,MAKELPARAM(420,20));
         pumpUntil([]{return replayActive && !commandPending;});
-        require(textOf(RECORD)==L"●  Start","Reply Mode did not switch action label");
+        require(textOf(RECORD)==L"●  Start","Replay mode did not switch action label");
         SendMessageW(h,WM_COMMAND,MAKEWPARAM(RECORD,BN_CLICKED),(LPARAM)GetDlgItem(h,RECORD));
         pumpUntil([]{return captureActive && !commandPending;});
         Sleep(1200); SendMessageW(h,WM_HOTKEY,2,0); pumpUntil([]{return !captureActive && !commandPending;});
         require(bufferAvailable && IsWindowEnabled(GetDlgItem(h,SAVE)),"F10 did not retain the stopped replay");
+        selectMode(true); require(!commandPending,"Clicking selected Replay mode restarted capture");
+        SendDlgItemMessageW(h,REPLAY,WM_KEYDOWN,VK_LEFT,0);
+        pumpUntil([]{return !replayActive && !commandPending;});
+        require(textOf(REPLAY)==L"Record mode selected" && textOf(RECORD)==L"●  Record","Left arrow did not select Record mode");
         engine->send(-1); engine.reset(); DestroyWindow(h); CoUninitialize();
         std::cout<<"UI contract passed: mode layout, F9/button toggles, F10 stop, live settings, retired keys, and startup-only updates\n"; return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<std::endl;return 1;}

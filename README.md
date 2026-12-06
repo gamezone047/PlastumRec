@@ -24,7 +24,7 @@ Keep the executable in a writable folder to save settings and install updates. R
 ## Use
 
 1. Select the destination with **Browse**, then choose resolution, FPS, video quality, and encoder. The Windows **primary display** is always captured, using its owning graphics adapter. Old Display settings are ignored. Defaults are Native resolution, 30 FPS, Balanced quality, and Auto — hardware preferred.
-2. **Reply Mode** is the prominent mode checkbox (label as requested). The colored badge shows **RECORD MODE** or **REPLAY MODE**. Changing the mode does not start an idle recorder. Each launch begins in Record mode.
+2. The large two-position switch selects **Record mode** on the left or **Replay mode** on the right. The selected half is highlighted. Click the desired side, use Left/Right while focused, or press Space to toggle. Clicking the selected mode does nothing. Changing the mode does not start an idle recorder. Each launch begins in Record mode.
 3. In **Record mode**, one full-width **Record / Stop** button starts and finishes a normal MP4. Save replay is hidden.
 4. In **Replay mode**, **Start / Stop** controls the rolling RAM buffer and **Save replay** exports the retained footage. Replay length is editable only in this mode (4–3600 seconds). Save is enabled only with footage available. Stop preserves the buffer; Start begins a fresh buffer. Each successful save consumes its interval so subsequent saved clips do not overlap.
 5. **Include system audio** is on by default. **Include microphone audio** is optional and off by default. Both are mixed into a single AAC track when enabled.
@@ -115,7 +115,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.7.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.7.1. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -181,3 +181,8 @@ py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating 
 - Recording-priority code was removed, not merely hidden. Tests check that capture leaves GPU and CPU priority unchanged. Old priority/display keys are retired when settings save.
 - Primary monitor selection enumerates adapters and matches the Windows monitor handle; it does not assume DXGI output zero. The recording indicator also uses the primary monitor.
 - `UiPreview.exe` renders the application's own hidden controls to development-only PNGs for layout review. No installed EXE is launched or replaced during release validation.
+
+
+### v1.7.1 checks
+
+- Replaced the mode checkbox and badge with one full-width segmented switch. Tests cover right-side pointer selection, left-arrow selection, selected-mode no-ops, action labels, and capture controls.
