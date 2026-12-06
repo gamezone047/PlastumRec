@@ -12,12 +12,12 @@ class Engine {
     int64_t recordStart=0; size_t bufferedBytes=0;
     static constexpr size_t memoryLimit=512ull*1024*1024;
     std::filesystem::path recordingPath;
-    struct SavedReplay { std::filesystem::path path; double seconds; };
+    struct SavedReplay { std::filesystem::path path; double seconds; int64_t start,finish; uint64_t generation; };
     std::future<SavedReplay> exportJob;
     unsigned serial=0;
     int bufferWidth=0,bufferHeight=0;
-    int fpsFrames=0;
-    int64_t fpsStart=0;
+    int64_t replayFloor=0;
+    uint64_t generation=0;
     void publish(std::wstring text) { report(std::move(text),recording,replay,false,!video.empty()); }
     std::filesystem::path outputPath(const wchar_t* prefix) {
         if(!std::filesystem::exists(cfg.folder)) std::filesystem::create_directories(cfg.folder);
@@ -26,7 +26,7 @@ class Engine {
     }
     std::wstring state() const {
         auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Record":L"Replay stopped - Save replay or Record again"):L"Ready");
-        if(capture) s+=L" | "+capture->encoderName;
+        if(capture) s+=L" | "+capture->encoderName+L" | "+std::to_wstring(cfg.fps)+L" FPS";
         s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
@@ -51,12 +51,6 @@ class Engine {
             bufferedBytes+=packet.data->size(); audio.push_back(packet);
             if(recordingFile && packet.time>=recordStart) recordingFile->put(packet);
         } else {
-            ++fpsFrames;
-            auto now=native::clockTime();
-            if(now-fpsStart>=native::second) {
-                fpsOverlay::captured=(int)std::lround((double)fpsFrames*native::second/(now-fpsStart));
-                fpsFrames=0; fpsStart=now;
-            }
             if(!video.empty()) video.back().duration=packet.time-video.back().time;
             bufferedBytes+=packet.data->size(); video.push_back(packet);
             if(waitingKey && packet.key) {
@@ -71,7 +65,7 @@ class Engine {
     void startCapture() {
         if(capture) return;
         video.clear(); audio.clear(); bufferedBytes=0; ramLimited=false;
-        fpsFrames=0; fpsStart=native::clockTime(); fpsOverlay::captured=0;
+        replayFloor=0; ++generation;
         capture=std::make_unique<native::Pipeline>(cfg,[this](native::Packet packet){accept(std::move(packet));});
         bufferWidth=(int)capture->width(); bufferHeight=(int)capture->height();
     }
@@ -90,7 +84,7 @@ class Engine {
         if(!replay) throw std::runtime_error("Enable replay mode before saving replay.");
         if(exportJob.valid()) throw std::runtime_error("A replay is already being saved. Wait for it to finish.");
         if(video.empty()) throw std::runtime_error("Replay is warming up; wait for the first keyframe.");
-        int64_t cutoff=video.back().time+video.back().duration-int64_t(cfg.seconds)*native::second; size_t begin=0;
+        int64_t cutoff=std::max(replayFloor,video.back().time+video.back().duration-int64_t(cfg.seconds)*native::second); size_t begin=0;
         // Start on a keyframe within the requested interval, never before it.
         while(begin<video.size() && (!video[begin].key || video[begin].time<cutoff)) ++begin;
         if(begin==video.size()) throw std::runtime_error("Wait for a replay keyframe.");
@@ -99,19 +93,22 @@ class Engine {
         for(const auto& a:audio) if(a.time>=start && a.time<finish) packets.push_back(a);
         std::stable_sort(packets.begin(),packets.end(),[](const auto& a,const auto& b){return a.time<b.time;});
         auto path=outputPath(L"Replay"); int width=bufferWidth,height=bufferHeight,fps=cfg.fps; bool mic=cfg.microphone||cfg.systemAudio;
-        exportJob=std::async(std::launch::async,[packets=std::move(packets),path,width,height,fps,mic,start,finish] {
+        auto savedGeneration=generation;
+        if(capture) capture->keyframe();
+        exportJob=std::async(std::launch::async,[packets=std::move(packets),path,width,height,fps,mic,start,finish,savedGeneration] {
             native::Mp4 file(path,width,height,fps,mic);
             for(const auto& p:packets) file.put(p);
-            file.finish(); return SavedReplay{path,double(finish-start)/native::second};
+            file.finish(); return SavedReplay{path,double(finish-start)/native::second,start,finish,savedGeneration};
         });
         publish(L"Saving replay from memory...");
     }
     void handle(const Command& c) {
-        if(c.action==APPLY) { if(capture) throw std::runtime_error("Stop capture before changing settings."); cfg=c.cfg; video.clear(); audio.clear(); bufferedBytes=0; publish(L"Settings applied. Press Record to start capture."); }
+        if(c.action==APPLY) { if(capture) throw std::runtime_error("Stop capture before changing settings."); cfg=c.cfg; ++generation; replayFloor=0; video.clear(); audio.clear(); bufferedBytes=0; publish(L"Settings applied. Press Record to start capture."); }
         else if(c.action==REPLAY) {
             if(recording) throw std::runtime_error("Stop capture before changing replay mode.");
-            replay=!replay; video.clear(); audio.clear(); bufferedBytes=0; publish(state());
+            replay=!replay; ++generation; replayFloor=0; video.clear(); audio.clear(); bufferedBytes=0; publish(state());
         } else if(c.action==RECORD && !recording) {
+            if(!c.cfg.folder.empty()) cfg=c.cfg;
             startCapture();
             if(!replay) { recordingPath=outputPath(L"Recording"); waitingKey=true; }
             recording=true; capture->keyframe(); publish(state());
@@ -134,7 +131,13 @@ class Engine {
                     if(has) { handle(c); lastStatus=native::clockTime(); }
                     if(capture) capture->tick();
                     if(exportJob.valid() && exportJob.wait_for(0ms)==std::future_status::ready) {
-                        try { auto saved=exportJob.get(); publish(L"Saved "+saved.path.filename().wstring()+L" | "+state()); notifyReplaySaved(saved.seconds); }
+                        try { auto saved=exportJob.get();
+                            if(saved.generation==generation) {
+                                replayFloor=std::max(replayFloor,saved.finish);
+                                while(!video.empty() && video.front().time<replayFloor) { bufferedBytes-=video.front().data->size(); video.pop_front(); }
+                                while(!audio.empty() && audio.front().time<replayFloor) { bufferedBytes-=audio.front().data->size(); audio.pop_front(); }
+                            }
+                            publish(L"Saved "+saved.path.filename().wstring()+L" | "+state()); notifyReplaySaved(saved.seconds,saved.start,saved.finish); }
                         catch(const std::exception& e) { publish(L"Replay save failed: "+wide(e.what())); }
                         lastStatus=native::clockTime();
                     }

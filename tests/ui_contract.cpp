@@ -27,7 +27,19 @@ int wmain() {
         LOGBRUSH brush{}; GetObjectW(darkBackground,sizeof(brush),&brush); require(brush.lbColor==RGB(30,31,34),"Wrong dark background");
         require(saveToast::textFor(5.2333)==L"Replay saved\nDuration: 00:05.2","Wrong popup duration");
         require(saveToast::textFor(59.96)==L"Replay saved\nDuration: 01:00.0","Duration rounding failed");
-        DestroyWindow(h); CoUninitialize();
-        std::cout<<"UI contract passed: F9/F10/F11, system audio default, replay-only Save, dark background and toast duration\n"; return 0;
+        // Change visible controls without Apply while stale saved settings disagree.
+        settings.fps=30; settings.microphone=true;
+        SetDlgItemTextW(h,FOLDER,L"G:\\Codex\\Temp\\ui-contract-output");
+        SendDlgItemMessageW(h,FPS,CB_SETCURSEL,2,0);
+        SendDlgItemMessageW(h,MICROPHONE,BM_SETCHECK,BST_UNCHECKED,0);
+        auto fresh=readSettings();
+        require(fresh.fps==60 && !fresh.microphone,"Record snapshot uses stale FPS or microphone state");
+        require(fresh.systemAudio,"Disabling microphone disabled system audio");
+        fpsOverlay::create(instance,0);
+        require(!IsWindowVisible(fpsOverlay::window),"Recording indicator visible while idle");
+        fpsOverlay::tick(true); require(IsWindowVisible(fpsOverlay::window),"Recording indicator absent while recording");
+        fpsOverlay::tick(false); require(!IsWindowVisible(fpsOverlay::window),"Recording indicator remains visible after Stop");
+        fpsOverlay::destroy(); DestroyWindow(h); CoUninitialize();
+        std::cout<<"UI contract passed: fresh 60 FPS/mic-off settings, rec visibility, F-key defaults and replay controls\n"; return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<std::endl;return 1;}
 }

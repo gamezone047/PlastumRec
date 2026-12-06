@@ -112,7 +112,7 @@ void report(std::wstring text,bool recording=false,bool replay=false,bool busy=f
     if(!PostMessageW(windowHandle,WM_UPDATE,0,(LPARAM)p)) delete p;
 }
 
-void notifyReplaySaved(double seconds) { PostMessageW(windowHandle,WM_REPLAYSAVED,(WPARAM)std::llround(seconds*1000),0); }
+void notifyReplaySaved(double seconds,int64_t,int64_t) { PostMessageW(windowHandle,WM_REPLAYSAVED,(WPARAM)std::llround(seconds*1000),0); }
 #include "native_engine.hpp"
 std::unique_ptr<Engine> engine;
 
@@ -144,7 +144,7 @@ void saveSettings() {
     put(L"Resolution",std::to_wstring(settings.resolution)); put(L"Microphone",settings.microphone?L"1":L"0"); put(L"MicId",settings.micId);
     for(int i=0;i<3;++i) put((L"Hotkey"+std::to_wstring(i)).c_str(),std::to_wstring(settings.keys[i]));
 }
-void applySettings() {
+Settings readSettings() {
     Settings next=settings; next.folder=textOf(FOLDER);
     auto number=[](const std::wstring& s,int low,int high) { size_t n; int v=std::stoi(s,&n); if(n!=s.size() || v<low || v>high) throw std::runtime_error("Replay must be 4-3600 seconds; display index must be 0-15."); return v; };
     next.seconds=number(textOf(DURATION),4,3600); next.display=number(textOf(DISPLAY),0,15);
@@ -156,10 +156,14 @@ void applySettings() {
     if(next.microphone && (mic<0 || mic>=(int)microphones.size())) throw std::runtime_error("No microphone selected. Connect a microphone and reopen the app, or turn microphone audio off.");
     next.micId=(mic>=0 && mic<(int)microphones.size())?microphones[mic].id:L"";
     if(next.folder.empty() || !next.folder.is_absolute()) throw std::runtime_error("Choose an absolute destination folder.");
-    fs::create_directories(next.folder);
     for(int i=0;i<3;++i) next.keys[i]=(WORD)SendDlgItemMessageW(windowHandle,HKREC+i,HKM_GETHOTKEY,0,0);
+    return next;
+}
+void applySettings(bool sendToEngine=true) {
+    Settings next=readSettings();
+    fs::create_directories(next.folder);
     if(!registerKeys(next)) { registerKeys(settings); throw std::runtime_error("Hotkeys are blank, duplicated, or used by another app. Choose other keys."); }
-    settings=next; saveSettings(); fpsOverlay::position(settings.display); commandPending=true; engine->send(APPLY,settings);
+    settings=next; saveSettings(); fpsOverlay::position(settings.display); if(sendToEngine) { commandPending=true; engine->send(APPLY,settings); }
 }
 void browse() {
     IFileDialog* dialog=nullptr;
@@ -237,8 +241,9 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 MessageBoxW(h,body.c_str(),L"About PlastumRec",MB_OK); return 0;
             }
             if(id==RECORD || id==STOP || id==SAVE || id==REPLAY) {
+                if(id==RECORD) applySettings(false);
                 for(int button:{RECORD,STOP,SAVE,REPLAY,APPLY,BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,button),FALSE);
-                commandPending=true; engine->send(id); setText(STATUS,L"Working...");
+                commandPending=true; engine->send(id,id==RECORD?settings:Settings{}); setText(STATUS,L"Working...");
             } else if(id==APPLY) applySettings(); else if(id==BROWSE) browse(); else if(id==OPEN) { fs::create_directories(settings.folder); ShellExecuteW(h,L"open",settings.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); }
             return 0;
         }

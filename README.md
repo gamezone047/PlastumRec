@@ -27,7 +27,7 @@ Keep the executable in a writable folder to save settings and install updates. R
 2. Choose display, resolution, FPS, video quality, and encoder. Defaults are Native resolution, 30 FPS, Balanced quality. Presets include 720p, 1080p, 1440p, and 4K; rates are 24, 30, 60, and 120 FPS.
 3. **Include system audio** is enabled by default and captures the default Windows playback device. Optionally enable **Include microphone audio** and select an input. It is off by default. Windows' default communications input is listed first when available.
 4. Set replay length in seconds: `120` means two minutes. Range: 4–3600 seconds.
-5. Apply settings. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
+5. **Record** automatically reads and saves the currently visible settings; you do not need to press Apply first. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. Each successful save consumes that footage: the next clip begins after the previous saved clip, with no overlapping source frames. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
 
 | Action | Default global shortcut |
 |---|---|
@@ -39,15 +39,15 @@ The old Ctrl+Shift+F9/F10/F11 defaults migrate to F9/F10/F11 on upgrade; custom 
 
 ## Encoding and memory
 
-Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio uses WASAPI loopback capture on the default Windows playback device selected when recording starts. Optional microphone capture uses the selected input. Both sources are aligned to the video clock and mixed into one AAC stereo track at 48 kHz / 128 kbps. When both sources are enabled, each is reduced to 70% before mixing, with clipping protection. Disable both audio options for video-only files. Silence from either source does not stall the other. Restart capture if the playback device changes; audio routed to a different device or protected/exclusive playback might not be captured.
+Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio uses WASAPI loopback capture on the default Windows playback device selected when recording starts. Optional microphone capture uses the selected input. Both sources are aligned to the video clock and mixed into one AAC stereo track at 48 kHz / 128 kbps. When both sources are enabled, each is reduced to 70% before mixing, with clipping protection. The unchecked microphone option does not open or capture the microphone endpoint. Record uses the current checkbox state even when Apply was not pressed. Disable both audio options for video-only files. If Windows or another app monitors microphone audio into the playback device (for example, Listen to this device), that monitored sound is already part of system audio; turn off that external monitoring to exclude it. Silence from either source does not stall the other. Restart capture if the playback device changes; audio routed to a different device or protected/exclusive playback might not be captured.
 
 Auto first tries direct NVIDIA NVENC, then Windows Media Foundation HEVC encoders. NVIDIA capture, scaling, and color conversion use GPU D3D11 textures. Windows HEVC fallback availability depends on installed Windows codecs and driver support; it uses CPU staging for encoder input. Intel, AMD, and Windows software choices are provided, but are not bundled codecs and are not guaranteed on every machine. Unsupported configurations report an error in the status line.
 
-High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
+High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately, and capture status shows the configured rate. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
-Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time. **Save replay is available only in replay mode with footage buffered**, including after Stop. A centered, non-interactive notification displays **Replay saved** and the saved video duration for 3.5 seconds after successful export. It does not appear on failure and is excluded from capture on supported Windows versions.
+Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time. **Save replay is available only in replay mode with footage buffered**, including after Stop. After a successful save, previously saved video/audio is removed from the eligible buffer. A forced keyframe starts the next segment while capture continues. Saving a paused buffer twice is prevented; failed exports do not advance the save boundary. A centered, non-interactive notification displays **Replay saved** and the saved video duration for 3.5 seconds after successful export. It does not appear on failure and is excluded from capture on supported Windows versions.
 
 ## Limitations
 
@@ -87,11 +87,11 @@ Native smoke tests cover 720p/30 without audio and 1080p/60 with AAC microphone 
 
 The standalone folder was checked before replay saving: only the EXE and settings file existed, and the selected output folder remained empty while replay ran. The executable imports Windows system libraries only and needs no accompanying runtime DLLs. Updater tests cover numeric versions, draft/prerelease exclusion, allowed release URLs, SHA-256 verification, and invalid executables.
 
-## FPS overlay
+## Recording indicator
 
-A click-through, non-activating overlay appears at the top-left of the selected display. It stays above normal, windowed 3D, and borderless-fullscreen windows. Green means idle and shows the display refresh rate; red means capture is active and shows achieved capture FPS, updated approximately once per second. It remains visible when the recorder is minimized and is excluded from recording on supported Windows versions.
+A small red **rec** indicator appears at the top-left of the selected display only while capture is running (manual recording or replay capture). It is hidden on startup, while replay is merely armed, and after Stop. The FPS counter has been removed. The indicator is click-through, does not take focus, remains visible when the recorder is minimized, and is excluded from recording on supported Windows versions.
 
-This is a desktop overlay, not a graphics API hook. It cannot reliably cover exclusive-fullscreen games, protected surfaces, other topmost overlays, or the secure desktop. Use borderless fullscreen for overlay visibility. The idle value is **not the game's rendering FPS**.
+This is a desktop overlay. It stays above normal, windowed 3D, and borderless-fullscreen windows, but cannot reliably cover exclusive-fullscreen games, protected surfaces, other topmost overlays, or the secure desktop.
 
 ## Automatic updates and publishing
 
@@ -107,7 +107,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.2.0. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.3.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -115,3 +115,10 @@ Drafts, prereleases, equal versions, and downgrades are ignored. Keep version ta
 - Fully decoded system-only, microphone-only, mixed, and video-only outputs; replay and manual recordings both passed.
 - Hidden-control tests verified F9/F10/F11, system-audio default, Save gating for manual/armed/active/stopped replay states, dark background, and duration formatting.
 - UI screenshot review was unavailable in the build environment because its automation sandbox could not initialize. The compiled UI and control behavior were tested; visual appearance still needs interactive review.
+
+### v1.3.0 checks
+
+- Changed visible controls from stale 30 FPS / microphone-on settings to 60 FPS / microphone-off without Apply; the Record settings snapshot reflected the new values.
+- Captured using a deliberately invalid microphone ID with microphone disabled, verifying that disabled input is not opened.
+- Checked the red recording indicator is hidden while idle, visible during capture, and hidden after Stop.
+- Saved two clips from one continuous capture and verified their original source timestamp intervals do not overlap; a repeated save of consumed paused footage was rejected.
