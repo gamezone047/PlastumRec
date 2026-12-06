@@ -17,6 +17,10 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN "$root\tests\updater_tests.cpp" /Fe:UpdaterTests.exe /link user32.lib shell32.lib winhttp.lib bcrypt.lib
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN "$root\tests\engine_smoke.cpp" /Fe:EngineSmoke.exe /link user32.lib gdi32.lib ole32.lib oleaut32.lib uuid.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib winmm.lib propsys.lib
+if errorlevel 1 exit /b 1
+rc /nologo /i "$root" /fo app.res "$root\src\app.rc"
+if errorlevel 1 exit /b 1
+cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN "$root\tests\ui_contract.cpp" app.res /Fe:UiContract.exe /link user32.lib gdi32.lib ole32.lib oleaut32.lib uuid.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib wmcodecdspuuid.lib winmm.lib propsys.lib comctl32.lib shell32.lib gdiplus.lib winhttp.lib bcrypt.lib uxtheme.lib dwmapi.lib
 "@
 $file = Join-Path $root 'build\compile-smoke.cmd'
 [IO.File]::WriteAllText($file,$content)

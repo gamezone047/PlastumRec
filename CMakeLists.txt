@@ -8,7 +8,7 @@ add_executable(PlastumRec WIN32 src/main.cpp src/app.rc)
 target_include_directories(PlastumRec PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(PlastumRec PRIVATE cxx_std_17)
 target_compile_definitions(PlastumRec PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(PlastumRec PRIVATE comctl32 ole32 oleaut32 shell32 uuid gdiplus d3d11 dxgi mfplat mf mfuuid wmcodecdspuuid winmm propsys winhttp bcrypt)
+target_link_libraries(PlastumRec PRIVATE comctl32 ole32 oleaut32 shell32 uuid gdiplus d3d11 dxgi mfplat mf mfuuid wmcodecdspuuid winmm propsys winhttp bcrypt uxtheme dwmapi)
 if(MSVC)
   target_compile_options(PlastumRec PRIVATE /W4 /EHsc /utf-8)
   # A single distributable EXE: statically link the Visual C++ runtime.

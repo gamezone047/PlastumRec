@@ -1,6 +1,6 @@
 # PlastumRec
 
-Native Windows C++17 display recorder with a generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit.
+Native Windows C++17 display recorder with a dark-gray interface, generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit.
 
 ## Download
 
@@ -25,21 +25,21 @@ Keep the executable in a writable folder to save settings and install updates. R
 
 1. Select the destination with **Browse**.
 2. Choose display, resolution, FPS, video quality, and encoder. Defaults are Native resolution, 30 FPS, Balanced quality. Presets include 720p, 1080p, 1440p, and 4K; rates are 24, 30, 60, and 120 FPS.
-3. Optionally enable **Include microphone audio** and select an input. It is off by default. Windows' default communications input is listed first when available.
+3. **Include system audio** is enabled by default and captures the default Windows playback device. Optionally enable **Include microphone audio** and select an input. It is off by default. Windows' default communications input is listed first when available.
 4. Set replay length in seconds: `120` means two minutes. Range: 4–3600 seconds.
 5. Apply settings. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
 
 | Action | Default global shortcut |
 |---|---|
-| Record | Ctrl+Shift+F9 |
-| Stop recording | Ctrl+Shift+F10 |
-| Save replay | Ctrl+Shift+F11 |
+| Record | F9 |
+| Stop recording | F10 |
+| Save replay | F11 |
 
-Click a shortcut field, press a new combination, then Apply. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Stop capture before changing settings. Applying settings or changing replay mode discards the paused buffer. Save it first if wanted. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
+The old Ctrl+Shift+F9/F10/F11 defaults migrate to F9/F10/F11 on upgrade; custom shortcuts are preserved. Click a shortcut field, press a new combination, then Apply. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Stop capture before changing settings. Applying settings or changing replay mode discards the paused buffer. Save it first if wanted. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
 
 ## Encoding and memory
 
-Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. Optional microphone audio uses WASAPI and AAC stereo, 48 kHz, 128 kbps. Microphone-off files have no audio track. System/game audio is not captured.
+Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio uses WASAPI loopback capture on the default Windows playback device selected when recording starts. Optional microphone capture uses the selected input. Both sources are aligned to the video clock and mixed into one AAC stereo track at 48 kHz / 128 kbps. When both sources are enabled, each is reduced to 70% before mixing, with clipping protection. Disable both audio options for video-only files. Silence from either source does not stall the other. Restart capture if the playback device changes; audio routed to a different device or protected/exclusive playback might not be captured.
 
 Auto first tries direct NVIDIA NVENC, then Windows Media Foundation HEVC encoders. NVIDIA capture, scaling, and color conversion use GPU D3D11 textures. Windows HEVC fallback availability depends on installed Windows codecs and driver support; it uses CPU staging for encoder input. Intel, AMD, and Windows software choices are provided, but are not bundled codecs and are not guaranteed on every machine. Unsupported configurations report an error in the status line.
 
@@ -47,13 +47,13 @@ High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
-Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time.
+Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time. **Save replay is available only in replay mode with footage buffered**, including after Stop. A centered, non-interactive notification displays **Replay saved** and the saved video duration for 3.5 seconds after successful export. It does not appear on failure and is excluded from capture on supported Windows versions.
 
 ## Limitations
 
 - Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
 - Display number is the DXGI output index on the default graphics adapter, starting at zero; it can differ from Windows Settings numbering. Rotated displays and capture across additional GPU adapters are unsupported.
-- HDR tone mapping, system audio, webcam video, region capture, and automatic Windows startup are not implemented.
+- HDR tone mapping, webcam video, region capture, and automatic Windows startup are not implemented.
 - Locked desktops, protected content, display changes, and disconnected devices can interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
 - MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
 
@@ -107,4 +107,11 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The initial release is v1.1.0; older pre-updater builds need this EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.2.0. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+
+### v1.2.0 checks
+
+- Captured a controlled 997 Hz playback tone with the microphone disabled and verified the tone in the saved AAC track.
+- Fully decoded system-only, microphone-only, mixed, and video-only outputs; replay and manual recordings both passed.
+- Hidden-control tests verified F9/F10/F11, system-audio default, Save gating for manual/armed/active/stopped replay states, dark background, and duration formatting.
+- UI screenshot review was unavailable in the build environment because its automation sandbox could not initialize. The compiled UI and control behavior were tested; visual appearance still needs interactive review.

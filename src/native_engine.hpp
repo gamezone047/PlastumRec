@@ -12,7 +12,8 @@ class Engine {
     int64_t recordStart=0; size_t bufferedBytes=0;
     static constexpr size_t memoryLimit=512ull*1024*1024;
     std::filesystem::path recordingPath;
-    std::future<std::filesystem::path> exportJob;
+    struct SavedReplay { std::filesystem::path path; double seconds; };
+    std::future<SavedReplay> exportJob;
     unsigned serial=0;
     int bufferWidth=0,bufferHeight=0;
     int fpsFrames=0;
@@ -26,6 +27,7 @@ class Engine {
     std::wstring state() const {
         auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Record":L"Replay stopped - Save replay or Record again"):L"Ready");
         if(capture) s+=L" | "+capture->encoderName;
+        s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
         return s;
@@ -58,7 +60,7 @@ class Engine {
             if(!video.empty()) video.back().duration=packet.time-video.back().time;
             bufferedBytes+=packet.data->size(); video.push_back(packet);
             if(waitingKey && packet.key) {
-                recordingFile=std::make_unique<native::Mp4>(recordingPath,(int)capture->width(),(int)capture->height(),cfg.fps,cfg.microphone);
+                recordingFile=std::make_unique<native::Mp4>(recordingPath,(int)capture->width(),(int)capture->height(),cfg.fps,cfg.microphone||cfg.systemAudio);
                 recordStart=packet.time; waitingKey=false;
                 for(const auto& a:audio) if(a.time>=recordStart) recordingFile->put(a);
             }
@@ -85,6 +87,7 @@ class Engine {
         publish(replay?state():hadFrame?L"Saved "+recordingPath.filename().wstring()+L" | "+state():L"Recording stopped before a frame was available.");
     }
     void saveReplay() {
+        if(!replay) throw std::runtime_error("Enable replay mode before saving replay.");
         if(exportJob.valid()) throw std::runtime_error("A replay is already being saved. Wait for it to finish.");
         if(video.empty()) throw std::runtime_error("Replay is warming up; wait for the first keyframe.");
         int64_t cutoff=video.back().time+video.back().duration-int64_t(cfg.seconds)*native::second; size_t begin=0;
@@ -95,11 +98,11 @@ class Engine {
         std::vector<native::Packet> packets(video.begin()+begin,video.end());
         for(const auto& a:audio) if(a.time>=start && a.time<finish) packets.push_back(a);
         std::stable_sort(packets.begin(),packets.end(),[](const auto& a,const auto& b){return a.time<b.time;});
-        auto path=outputPath(L"Replay"); int width=bufferWidth,height=bufferHeight,fps=cfg.fps; bool mic=cfg.microphone;
-        exportJob=std::async(std::launch::async,[packets=std::move(packets),path,width,height,fps,mic] {
+        auto path=outputPath(L"Replay"); int width=bufferWidth,height=bufferHeight,fps=cfg.fps; bool mic=cfg.microphone||cfg.systemAudio;
+        exportJob=std::async(std::launch::async,[packets=std::move(packets),path,width,height,fps,mic,start,finish] {
             native::Mp4 file(path,width,height,fps,mic);
             for(const auto& p:packets) file.put(p);
-            file.finish(); return path;
+            file.finish(); return SavedReplay{path,double(finish-start)/native::second};
         });
         publish(L"Saving replay from memory...");
     }
@@ -131,7 +134,7 @@ class Engine {
                     if(has) { handle(c); lastStatus=native::clockTime(); }
                     if(capture) capture->tick();
                     if(exportJob.valid() && exportJob.wait_for(0ms)==std::future_status::ready) {
-                        try { auto path=exportJob.get(); publish(L"Saved "+path.filename().wstring()+L" | "+state()); }
+                        try { auto saved=exportJob.get(); publish(L"Saved "+saved.path.filename().wstring()+L" | "+state()); notifyReplaySaved(saved.seconds); }
                         catch(const std::exception& e) { publish(L"Replay save failed: "+wide(e.what())); }
                         lastStatus=native::clockTime();
                     }

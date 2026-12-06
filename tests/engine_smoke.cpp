@@ -17,6 +17,7 @@ void report(std::wstring text,bool recording=false,bool=false,bool=false,bool bu
     if(text.find(L"Error:")==0) failed=true;
     std::wcout<<text<<std::endl;
 }
+void notifyReplaySaved(double seconds) { std::cout<<"Replay notification: "<<seconds<<" seconds\n"; }
 #include "../src/native_engine.hpp"
 void require(bool ok,const char* s) {if(!ok) throw std::runtime_error(s);}
 int wmain(int argc,wchar_t** argv) {
@@ -36,7 +37,10 @@ int wmain(int argc,wchar_t** argv) {
         require(!failed && !std::filesystem::is_empty(s.folder),"Stopped replay did not save");
         engine.send(REPLAY); Sleep(300);
         require(!buffered,"Disabling replay did not clear buffer");
-        engine.send(RECORD); Sleep(2500); engine.send(STOP); Sleep(1000);
+        engine.send(RECORD); Sleep(2500);
+        engine.send(SAVE); Sleep(300);
+        require(failed && running,"Save outside replay was not rejected without stopping recording");
+        failed=false; engine.send(STOP); Sleep(1000);
         require(!failed && !running && !buffered,"Manual recording did not finalize");
         engine.send(-1);
         std::cout<<"Engine replay arming, start, rolling limit, stop, saved snapshot and manual mode passed\n";

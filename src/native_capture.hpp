@@ -390,55 +390,100 @@ public:
     void drain() { transform.drain(); }
 };
 
-class Microphone {
-    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> capture; Transform aac;
-    std::vector<uint8_t> pcm; uint64_t inputFrames=0,outputFrames=0; int64_t start=0;
-    Receiver receive;
-    void encodePending() {
-        size_t consumed=0;
-        while(pcm.size()-consumed>=4096 && aac.ready()) { aac.input(pcm.data()+consumed,4096,(int64_t)(inputFrames*second/48000),1024*second/48000); consumed+=4096; inputFrames+=1024; }
-        if(consumed) pcm.erase(pcm.begin(),pcm.begin()+consumed);
+// Timestamped WASAPI inputs share the video QPC clock. Silent loopback periods
+// are filled by the mixer, so the microphone never waits for desktop sound.
+class AudioSource {
+    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> capture;
+    std::deque<int16_t> samples; int64_t base=0,origin=0;
+public:
+    ~AudioSource() { if(client) client->Stop(); }
+    void init(const Settings& cfg,bool loopback) {
+        ComPtr<IMMDeviceEnumerator> e; check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&e)),"Find audio devices");
+        ComPtr<IMMDevice> device;
+        if(loopback) check(e->GetDefaultAudioEndpoint(eRender,eConsole,&device),"No system playback device is available");
+        else if(cfg.micId.empty()) check(e->GetDefaultAudioEndpoint(eCapture,eCommunications,&device),"No microphone is available");
+        else check(e->GetDevice(cfg.micId.c_str(),&device),"Selected microphone is unavailable");
+        check(device->Activate(__uuidof(IAudioClient),CLSCTX_INPROC_SERVER,nullptr,&client),"Open audio device");
+        WAVEFORMATEX f{}; f.wFormatTag=WAVE_FORMAT_PCM; f.nChannels=2; f.nSamplesPerSec=48000; f.wBitsPerSample=16; f.nBlockAlign=4; f.nAvgBytesPerSec=192000;
+        DWORD flags=AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY|AUDCLNT_STREAMFLAGS_NOPERSIST;
+        if(loopback) flags|=AUDCLNT_STREAMFLAGS_LOOPBACK;
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,second/5,0,&f,nullptr),loopback?"Initialize system audio loopback":"Initialize microphone audio");
+        check(client->GetService(IID_PPV_ARGS(&capture)),"Create audio capture service");
+    }
+    void begin(int64_t start) { origin=start; check(client->Start(),"Start audio capture"); }
+    void stop() { if(client) client->Stop(); }
+    void poll() {
+        UINT32 count=0; check(capture->GetNextPacketSize(&count),"Read audio packet count");
+        while(count) {
+            BYTE* bytes=nullptr; DWORD flags=0; UINT64 position=0,qpc=0;
+            check(capture->GetBuffer(&bytes,&count,&flags,&position,&qpc),"Read audio packet");
+            int64_t end=base+(int64_t)samples.size()/2;
+            int64_t target=(flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)?end:((int64_t)qpc-origin)*48000/second;
+            // Absorb sub-millisecond timestamp jitter without inserting gaps.
+            if(std::abs(target-end)<48) target=end;
+            int64_t skip=std::max<int64_t>(0,end-target);
+            if(target>end && target-end<480000) samples.insert(samples.end(),size_t(target-end)*2,0);
+            else if(target-end>=480000) { capture->ReleaseBuffer(count); throw std::runtime_error("Audio clock discontinuity; restart capture"); }
+            for(int64_t i=skip;i<count;++i) {
+                int16_t pair[2]{}; if(!(flags&AUDCLNT_BUFFERFLAGS_SILENT)) memcpy(pair,bytes+i*4,4);
+                samples.push_back(pair[0]); samples.push_back(pair[1]);
+            }
+            check(capture->ReleaseBuffer(count),"Release audio packet");
+            if(samples.size()>480000*2) throw std::runtime_error("Audio capture cannot keep up");
+            check(capture->GetNextPacketSize(&count),"Read next audio packet");
+        }
+    }
+    void mix(int16_t* output,int64_t first,size_t frames,bool attenuate) {
+        while(base<first && samples.size()>=2) { samples.pop_front(); samples.pop_front(); ++base; }
+        if(base<first) base=first;
+        for(size_t i=0;i<frames;++i) {
+            for(int channel=0;channel<2;++channel) {
+                int value=0; if(!samples.empty()) { value=samples.front(); samples.pop_front(); }
+                if(attenuate) value=value*7/10;
+                size_t index=i*2+channel; output[index]=(int16_t)std::clamp<int>(output[index]+value,-32768,32767);
+            }
+            ++base;
+        }
+    }
+};
+class AudioMixer {
+    std::unique_ptr<AudioSource> system,microphone; Transform aac;
+    uint64_t inputFrames=0,outputFrames=0; int64_t start=0; Receiver receive;
+    void emit(int64_t until) {
+        while((int64_t)inputFrames+1024<=until && aac.ready()) {
+            int16_t pcm[2048]{};
+            if(system) system->mix(pcm,(int64_t)inputFrames,1024,microphone!=nullptr);
+            if(microphone) microphone->mix(pcm,(int64_t)inputFrames,1024,system!=nullptr);
+            aac.input((uint8_t*)pcm,sizeof(pcm),(int64_t)(inputFrames*second/48000),1024*second/48000); inputFrames+=1024;
+        }
     }
 public:
-    ~Microphone() { if(client) client->Stop(); }
     void init(const Settings& cfg,Receiver callback) {
-        receive=std::move(callback); ComPtr<IMMDeviceEnumerator> e; check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&e)),"Find microphone devices");
-        ComPtr<IMMDevice> device;
-        if(cfg.micId.empty()) check(e->GetDefaultAudioEndpoint(eCapture,eCommunications,&device),"No microphone is available");
-        else check(e->GetDevice(cfg.micId.c_str(),&device),"Selected microphone is unavailable; choose it again");
-        check(device->Activate(__uuidof(IAudioClient),CLSCTX_INPROC_SERVER,nullptr,&client),"Open microphone");
+        receive=std::move(callback);
+        if(cfg.systemAudio) { system=std::make_unique<AudioSource>(); system->init(cfg,true); }
+        if(cfg.microphone) { microphone=std::make_unique<AudioSource>(); microphone->init(cfg,false); }
         WAVEFORMATEX format{}; format.wFormatTag=WAVE_FORMAT_PCM; format.nChannels=2; format.nSamplesPerSec=48000; format.wBitsPerSample=16; format.nBlockAlign=4; format.nAvgBytesPerSec=192000;
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,second/10,0,&format,nullptr),"Start microphone format (check Windows microphone access)");
-        check(client->GetService(IID_PPV_ARGS(&capture)),"Create microphone capture service");
         ComPtr<IMFTransform> encoder; check(CoCreateInstance(CLSID_AACMFTEncoder,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&encoder)),"Create Windows AAC encoder");
         aac.attach(encoder,true,[this](Packet p){p.time=(int64_t)(outputFrames*second/48000); p.duration=1024*second/48000; outputFrames+=1024; receive(std::move(p));});
         ComPtr<IMFMediaType> output; MFCreateMediaType(&output); output->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio); output->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_AAC); output->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,2); output->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,48000); output->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE,16); output->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,16000); output->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE,0);
         check(encoder->SetOutputType(0,output.Get(),0),"Set AAC output format");
         ComPtr<IMFMediaType> input; MFCreateMediaType(&input); check(MFInitMediaTypeFromWaveFormatEx(input.Get(),&format,sizeof(format)),"Set PCM microphone format"); check(encoder->SetInputType(0,input.Get(),0),"Set AAC input format"); aac.begin();
     }
-    void begin(int64_t origin) { start=origin; check(client->Start(),"Start microphone capture"); }
+    void begin(int64_t origin) { start=origin; if(system) system->begin(origin); if(microphone) microphone->begin(origin); }
     void tick() {
-        UINT32 count=0; check(capture->GetNextPacketSize(&count),"Read microphone packet count");
-        while(count) {
-            BYTE* bytes=nullptr; DWORD flags=0; UINT64 position=0,qpc=0;
-            check(capture->GetBuffer(&bytes,&count,&flags,&position,&qpc),"Read microphone packet");
-            // Align microphone to the video clock; compensate discontinuities with silence.
-            int64_t target=((int64_t)qpc-start)*48000/second;
-            int64_t queued=(int64_t)inputFrames+(int64_t)pcm.size()/4;
-            if(!(flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && target>queued+2400 && target-queued<480000) pcm.insert(pcm.end(),size_t(target-queued)*4,0);
-            if(flags&AUDCLNT_BUFFERFLAGS_SILENT) pcm.insert(pcm.end(),size_t(count)*4,0);
-            else pcm.insert(pcm.end(),bytes,bytes+size_t(count)*4);
-            check(capture->ReleaseBuffer(count),"Release microphone packet"); encodePending();
-            check(capture->GetNextPacketSize(&count),"Read next microphone packet");
-        }
-        encodePending();
-        if(pcm.size()>1920000) throw std::runtime_error("Microphone encoder cannot keep up.");
+        if(system) system->poll(); if(microphone) microphone->poll();
+        // 100 ms of alignment headroom handles independent endpoint packet delivery.
+        emit(std::max<int64_t>(0,(clockTime()-start-second/10)*48000/second));
     }
-    void finish() { client->Stop(); tick(); if(!pcm.empty()) { pcm.resize((pcm.size()+4095)/4096*4096,0); encodePending(); } aac.drain(); }
+    void finish() {
+        int64_t end=(clockTime()-start)*48000/second;
+        if(system) { system->stop(); system->poll(); } if(microphone) { microphone->stop(); microphone->poll(); }
+        emit((end+1023)/1024*1024); aac.drain();
+    }
 };
 
 class Pipeline {
-    Settings cfg; Receiver receiver; std::unique_ptr<Desktop> desktop; std::unique_ptr<NvEncoder> nv; std::unique_ptr<WindowsVideo> windows; std::unique_ptr<Microphone> mic;
+    Settings cfg; Receiver receiver; std::unique_ptr<Desktop> desktop; std::unique_ptr<NvEncoder> nv; std::unique_ptr<WindowsVideo> windows; std::unique_ptr<AudioMixer> mic;
     int64_t origin=0,lastSlot=-1,lastKey=-second*10; bool force=true; bool timing=false;
 public:
     std::wstring encoderName;
@@ -449,7 +494,7 @@ public:
             catch(...) { nv.reset(); if(cfg.encoder==1) throw; }
         }
         if(!nv) { windows=std::make_unique<WindowsVideo>(); windows->init(*desktop,cfg,receiver); encoderName=L"Windows HEVC"; }
-        if(cfg.microphone) { mic=std::make_unique<Microphone>(); mic->init(cfg,receiver); }
+        if(cfg.microphone || cfg.systemAudio) { mic=std::make_unique<AudioMixer>(); mic->init(cfg,receiver); }
         origin=clockTime(); if(mic) mic->begin(origin); timeBeginPeriod(1); timing=true;
     }
     ~Pipeline() { if(timing) timeEndPeriod(1); }

@@ -46,6 +46,7 @@ inline void create(HINSTANCE instance,int display) {
 }
 inline void tick(bool active) {
     recording=active;
+    if(!window) return;
     SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     InvalidateRect(window,nullptr,FALSE);
 }
