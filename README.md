@@ -35,6 +35,8 @@ Keep the executable in a writable folder to save settings and install updates. R
 | Stop recording | F10 |
 | Save replay | F11 |
 
+**Prioritize recording** is an optional checkbox beside system audio, off by default. When enabled, PlastumRec requests real-time GPU scheduling for its own process and raises the capture device's GPU priority. This can reduce capture stalls when a game occupies the GPU, but may reduce game FPS. It changes no CPU priority or persistent Windows setting. Toggle it live without restarting capture or clearing replay history; the choice saves automatically. Disabling it or ending capture restores the previous priority. Idle/armed replay does not request the boost. If Windows or the driver refuses the request, recording continues and the status says **GPU priority unavailable**. The app does not request administrator elevation.
+
 The old Ctrl+Shift+F9/F10/F11 defaults migrate to F9/F10/F11 on upgrade; custom shortcuts are preserved. Click a shortcut field and press a new combination; it saves automatically. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Settings stay editable during capture, including replay mode. Switching between normal and replay capture finalizes any manual file and starts fresh in the selected mode. Changing display, resolution, FPS, quality, encoder, or audio safely finalizes the current manual MP4 and continues in a new file, or restarts the replay buffer. These changes can cause a brief capture gap. Save wanted replay footage before making those changes. Replay-length changes trim the existing history without restarting; hotkeys and destination apply without interrupting capture. A new destination affects subsequently created files, not a file already recording. Invalid partial text edits leave the last valid settings active and show a status message. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
 
 ## Encoding and memory
@@ -111,7 +113,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.5.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.5.1. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -141,3 +143,12 @@ Drafts, prereleases, equal versions, and downgrades are ignored. Keep version ta
 - The three-minute final soak passed and both roughly 29.6-second replays fully decoded with AAC audio. Private process memory was about 229 MiB at the end, and GDI object count stayed at four. Under concurrent gameplay load, these clips averaged about 44 and 51 FPS, so this is not a claim of sustained 60 FPS on a saturated GPU.
 - Profiling found substantial synchronous encoder and cursor waits under gameplay GPU load. Queued encoding and GPU cursor compositing removed those per-frame CPU waits. Near-full GPU utilization still reduced throughput; the low-load comparison reached 60 FPS. These tests are not a two-hour gameplay reproduction, and the original reported clip was unavailable.
 - Cursor shader bytecode is checked in and embedded. After editing `src/cursor.hlsl`, regenerate it with `scripts\build-cursor-shaders.ps1` using the Windows SDK.
+
+### v1.5.1 checks
+
+- The supplied problem clip averaged 30.2 FPS with a 233 ms maximum frame gap. Successful decoding alone was insufficient to validate recording smoothness.
+- Tests now check actual packet durations as well as average FPS. `scripts\verify-clips.ps1` accepts `-MaxVideoGapMs` to reject long frame gaps.
+- Hidden-control tests verify the new option defaults off, applies immediately, and persists. Engine tests verify live enable/disable without losing replay history, restoration on Stop and exception unwinding, and unchanged CPU priority.
+- The soak harness now defaults to production-equivalent capture code. Optional detailed profiling can be compiled with `scripts\build-smoke.ps1 -CaptureDiagnostics`; it is not present in the release EXE. Compare with `build\EngineSmoke.exe G:\Codex\Temp\priority-on 120 priority-on` or an isolated `priority-off` run. These modes use the actual saved setting and verify priority restoration on Stop.
+- Early prioritized tests reached 60 FPS with 16.7 ms frame gaps, but a repeat still had a 100 ms gap. The option is therefore opt-in, not a guarantee of sustained 60 FPS or a claim that the original two-hour issue is fully resolved.
+- Final production-equivalent prioritized clips averaged 57.6 and 59.0 FPS, with maximum frame gaps of 83.3 and 50 ms. They decoded successfully, but did not satisfy the strict 60 FPS / 25 ms smoothness gate. Live-toggle, Stop, exception and failed-startup priority restoration tests passed. This release adds the optional mode; it is not presented as a complete stutter fix.

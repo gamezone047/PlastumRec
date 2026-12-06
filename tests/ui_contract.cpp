@@ -13,6 +13,7 @@ int wmain() {
         HWND h=CreateWindowW(cls.lpszClassName,L"Hidden UI contract",WS_OVERLAPPED,0,0,608,950,nullptr,nullptr,instance,nullptr);
         require(h!=nullptr,"UI creation failed");
         require(settings.systemAudio,"System audio default is off");
+        require(!settings.prioritizeRecording && SendDlgItemMessageW(h,PRIORITIZE,BM_GETCHECK,0,0)==BST_UNCHECKED,"Priority must be opt-in");
         require(SendDlgItemMessageW(h,SYSTEMAUDIO,BM_GETCHECK,0,0)==BST_CHECKED,"System audio checkbox not selected");
         for(int i=0;i<3;++i) require(SendDlgItemMessageW(h,HKREC+i,HKM_GETHOTKEY,0,0)==MAKEWORD(VK_F9+i,0),"Wrong default hotkey");
         require(!IsWindowEnabled(GetDlgItem(h,SAVE)),"Save enabled at startup");
@@ -51,6 +52,9 @@ int wmain() {
         SendDlgItemMessageW(h,SYSTEMAUDIO,BM_SETCHECK,BST_UNCHECKED,0);
         SendMessageW(h,WM_COMMAND,MAKEWPARAM(SYSTEMAUDIO,BN_CLICKED),(LPARAM)GetDlgItem(h,SYSTEMAUDIO));
         require(!settings.systemAudio,"Audio checkbox did not automatically apply");
+        SendDlgItemMessageW(h,PRIORITIZE,BM_SETCHECK,BST_CHECKED,0);
+        SendMessageW(h,WM_COMMAND,MAKEWPARAM(PRIORITIZE,BN_CLICKED),(LPARAM)GetDlgItem(h,PRIORITIZE));
+        require(settings.prioritizeRecording && GetPrivateProfileIntW(L"Settings",L"PrioritizeRecording",0,configPath.c_str())==1,"Priority checkbox did not apply and persist");
         SetDlgItemTextW(h,DURATION,L"15");
         SendMessageW(h,WM_TIMER,2,0);
         require(settings.seconds==15 && GetPrivateProfileIntW(L"Settings",L"Seconds",0,configPath.c_str())==15,"Debounced field did not persist");

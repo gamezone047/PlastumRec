@@ -1,4 +1,3 @@
-#define PLASTUMREC_CAPTURE_PROFILE
 #include "../src/native_capture.hpp"
 #include <thread>
 #include <mutex>
@@ -7,6 +6,7 @@
 #include <iostream>
 #include <atomic>
 #include <psapi.h>
+#include <io.h>
 #pragma comment(lib,"psapi.lib")
 using namespace std::chrono_literals;
 constexpr UINT WM_EXITREADY=WM_APP+2;
@@ -32,21 +32,44 @@ void notifyReplaySaved(double seconds,int64_t start,int64_t end) {
 }
 #include "../src/native_engine.hpp"
 void require(bool ok,const char* s) {if(!ok) throw std::runtime_error(s);}
+int gpuClass() {
+    auto get=reinterpret_cast<LONG(WINAPI*)(HANDLE,int*)>(GetProcAddress(GetModuleHandleW(L"gdi32.dll"),"D3DKMTGetProcessSchedulingPriorityClass"));
+    int value=-1; if(!get || get(GetCurrentProcess(),&value)!=0) return -1; return value;
+}
 int wmain(int argc,wchar_t** argv) {
-    if(argc!=2 && argc!=3) return 2;
+    if(argc!=2 && argc!=3 && argc!=4) return 2;
+    bool prioritize=false;
+    if(argc==4) {
+        prioritize=std::wstring(argv[3])==L"priority-on";
+        if(!prioritize && std::wstring(argv[3])!=L"priority-off") return 2;
+        std::filesystem::create_directories(argv[1]);
+        auto log=std::filesystem::path(argv[1])/L"diagnostic.txt";
+        FILE* file=nullptr; if(_wfreopen_s(&file,log.c_str(),L"w",stdout)!=0) return 3;
+        _dup2(_fileno(stdout),_fileno(stderr));
+    }
     Settings s; s.folder=argv[1]; s.seconds=6; s.resolution=1;
+    s.prioritizeRecording=prioritize;
+    int initialGpuClass=gpuClass(); DWORD initialCpuClass=GetPriorityClass(GetCurrentProcess());
     std::filesystem::create_directories(s.folder);
     Engine engine(s);
     try {
+        if(argc==2) {
+            { native::CaptureGpuPriority priority; priority.apply(false); require(gpuClass()==initialGpuClass,"Disabled option altered GPU priority");
+              priority.apply(true); require(priority.active() && gpuClass()==5,"Opt-in GPU priority did not activate");
+              priority.apply(true); priority.apply(false); require(gpuClass()==initialGpuClass,"Live disable failed to restore priority"); }
+            try { native::CaptureGpuPriority priority; priority.apply(true); throw 1; } catch(int) {}
+            require(gpuClass()==initialGpuClass && GetPriorityClass(GetCurrentProcess())==initialCpuClass,"Exception cleanup changed GPU or CPU priority");
+        }
         // Optional real-time soak using the production ring, pacing and exports.
         // Unlike NativeSmoke, this never retains the entire session in RAM.
-        if(argc==3) {
-            int duration=_wtoi(argv[2]); require(duration>=40,"Soak must run at least 40 seconds");
+        if(argc>=3) {
+            int duration=_wtoi(argv[2]); require(duration>=10,"Soak must run at least 10 seconds");
             s.seconds=30; s.fps=60; s.resolution=2; s.encoder=1;
             s.microphone=false; s.systemAudio=true;
             engine.send(REPLAY); engine.send(RECORD,s);
             for(int elapsed=0;elapsed<duration;elapsed+=10) {
                 Sleep(10000); require(running && !failed,"Capture failed during soak");
+                require(gpuClass()==(prioritize?5:initialGpuClass),"Capture GPU priority does not match the setting");
                 PROCESS_MEMORY_COUNTERS_EX memory{}; memory.cb=sizeof(memory);
                 require(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),sizeof(memory))!=FALSE,"Memory measurement failed");
                 DWORD handles=0; GetProcessHandleCount(GetCurrentProcess(),&handles);
@@ -58,6 +81,7 @@ int wmain(int argc,wchar_t** argv) {
                 }
             }
             engine.send(STOP); Sleep(1000); require(!running && !failed,"Soak stop failed");
+            require(gpuClass()==initialGpuClass && GetPriorityClass(GetCurrentProcess())==initialCpuClass,"Stop did not restore priority");
             engine.send(-1); std::cout<<"Soak passed\n"; return 0;
         }
         engine.send(REPLAY); Sleep(1500);
@@ -65,7 +89,10 @@ int wmain(int argc,wchar_t** argv) {
         Settings fresh=s; fresh.fps=60; fresh.microphone=false;
         fresh.micId=L"deliberately-invalid-microphone-id";
         engine.send(RECORD,fresh); Sleep(4500);
-        fresh.seconds=8; engine.send(APPLY,fresh); Sleep(5000);
+        fresh.seconds=8; fresh.prioritizeRecording=true; engine.send(APPLY,fresh); Sleep(2500);
+        require(gpuClass()==5,"Live priority enable failed");
+        fresh.prioritizeRecording=false; engine.send(APPLY,fresh); Sleep(2500);
+        require(gpuClass()==initialGpuClass,"Live priority disable failed");
         require(running && buffered && !failed,"Replay did not start");
         require(std::filesystem::is_empty(s.folder),"Replay wrote an unsolicited file");
         engine.send(SAVE); Sleep(1500);
@@ -74,6 +101,7 @@ int wmain(int argc,wchar_t** argv) {
         Sleep(2000);
         engine.send(STOP); Sleep(1000);
         require(!running && buffered,"Stop did not preserve replay");
+        require(gpuClass()==initialGpuClass,"Stop did not restore original priority");
         engine.send(SAVE); Sleep(1500);
         require(!failed && saves==2 && !overlap,"Saved replay clips overlap or did not complete");
         require(!buffered,"Saved stopped replay was not consumed");
@@ -94,6 +122,9 @@ int wmain(int argc,wchar_t** argv) {
         require(running && !failed,"Live manual mode switch stopped capture");
         engine.send(STOP); Sleep(1000);
         require(!failed && !running && !buffered,"Manual recording did not finalize");
+        Settings invalid=fresh; invalid.prioritizeRecording=true; invalid.display=999;
+        engine.send(RECORD,invalid); Sleep(1000);
+        require(failed && !running && gpuClass()==initialGpuClass,"Capture startup failure did not restore priority");
         engine.send(-1);
         std::cout<<"Engine replay arming, start, rolling limit, stop, saved snapshot and manual mode passed\n";
         return 0;

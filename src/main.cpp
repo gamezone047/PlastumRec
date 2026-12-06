@@ -32,7 +32,7 @@ namespace Gdiplus { using std::min; using std::max; }
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 constexpr UINT WM_UPDATE = WM_APP + 1, WM_EXITREADY = WM_APP + 2, WM_REPLAYSAVED = WM_APP + 3;
-enum { RECORD=101, STOP, SAVE, REPLAY, APPLY, BROWSE, OPEN, FOLDER, DURATION, FPS, QUALITY, DISPLAY, ENCODER, HKREC, HKSTOP, HKSAVE, STATUS, RESOLUTION, MICROPHONE, MICDEVICE, BRAND, ABOUT, CHECKUPDATE, UPDATESTATUS, SYSTEMAUDIO };
+enum { RECORD=101, STOP, SAVE, REPLAY, APPLY, BROWSE, OPEN, FOLDER, DURATION, FPS, QUALITY, DISPLAY, ENCODER, HKREC, HKSTOP, HKSAVE, STATUS, RESOLUTION, MICROPHONE, MICDEVICE, BRAND, ABOUT, CHECKUPDATE, UPDATESTATUS, SYSTEMAUDIO, PRIORITIZE };
 HWND windowHandle{};
 fs::path appDir, configPath;
 HFONT uiFont{}, titleFont{};
@@ -141,6 +141,7 @@ void saveSettings() {
     auto put=[&](const wchar_t* k,const std::wstring& v) { if(!WritePrivateProfileStringW(L"Settings",k,v.c_str(),configPath.c_str())) throw std::runtime_error("Cannot save settings beside the application."); };
     put(L"Folder",settings.folder.wstring()); put(L"Seconds",std::to_wstring(settings.seconds)); put(L"FPS",std::to_wstring(settings.fps)); put(L"Quality",std::to_wstring(settings.quality)); put(L"Display",std::to_wstring(settings.display)); put(L"Encoder",std::to_wstring(settings.encoder));
     put(L"SystemAudio",settings.systemAudio?L"1":L"0"); put(L"HotkeyDefaultsVersion",L"2");
+    put(L"PrioritizeRecording",settings.prioritizeRecording?L"1":L"0");
     put(L"Resolution",std::to_wstring(settings.resolution)); put(L"Microphone",settings.microphone?L"1":L"0"); put(L"MicId",settings.micId);
     for(int i=0;i<3;++i) put((L"Hotkey"+std::to_wstring(i)).c_str(),std::to_wstring(settings.keys[i]));
 }
@@ -151,6 +152,7 @@ Settings readSettings() {
     next.fps=frameRates[std::clamp(selection(FPS),0,3)]; next.resolution=std::clamp(selection(RESOLUTION),0,4);
     int qualityValues[]={22,26,30}; next.quality=qualityValues[selection(QUALITY)]; next.encoder=selection(ENCODER);
     next.systemAudio=SendDlgItemMessageW(windowHandle,SYSTEMAUDIO,BM_GETCHECK,0,0)==BST_CHECKED;
+    next.prioritizeRecording=SendDlgItemMessageW(windowHandle,PRIORITIZE,BM_GETCHECK,0,0)==BST_CHECKED;
     next.microphone=SendDlgItemMessageW(windowHandle,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED;
     int mic=selection(MICDEVICE);
     if(next.microphone && (mic<0 || mic>=(int)microphones.size())) throw std::runtime_error("No microphone selected. Connect a microphone and reopen the app, or turn microphone audio off.");
@@ -204,6 +206,14 @@ void createUI() {
     EnableWindow(GetDlgItem(windowHandle,MICDEVICE),settings.microphone&&!microphones.empty());
     control(L"BUTTON",L"Include system audio",SYSTEMAUDIO,24,446,280,28,WS_TABSTOP|BS_AUTOCHECKBOX);
     SendDlgItemMessageW(windowHandle,SYSTEMAUDIO,BM_SETCHECK,settings.systemAudio?BST_CHECKED:BST_UNCHECKED,0);
+    auto priority=control(L"BUTTON",L"Prioritize recording",PRIORITIZE,310,446,270,28,WS_TABSTOP|BS_AUTOCHECKBOX);
+    SendMessageW(priority,BM_SETCHECK,settings.prioritizeRecording?BST_CHECKED:BST_UNCHECKED,0);
+    auto tip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,windowHandle,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if(tip) {
+        TOOLINFOW info{sizeof(info)}; info.uFlags=TTF_IDISHWND|TTF_SUBCLASS; info.hwnd=windowHandle; info.uId=(UINT_PTR)priority;
+        info.lpszText=const_cast<wchar_t*>(L"Give recording real-time GPU priority during capture. May reduce game FPS. Applies live; Stop restores the previous priority.");
+        SendMessageW(tip,TTM_ADDTOOLW,0,(LPARAM)&info); SendMessageW(tip,TTM_SETMAXTIPWIDTH,0,300);
+    }
     label(L"Save folder",24,456); control(L"EDIT",settings.folder.c_str(),FOLDER,24,480,454,28,WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL);
     control(L"BUTTON",L"Browse...",BROWSE,486,479,94,30,WS_TABSTOP|BS_OWNERDRAW);
     label(L"GLOBAL HOTKEYS",24,531); label(L"Record",24,559,160); label(L"Stop",214,559,160); label(L"Save replay",404,559,160);
@@ -240,7 +250,7 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(msg==WM_HOTKEY && !IsWindowEnabled(GetDlgItem(h,id))) return 0;
             if(msg==WM_COMMAND && engine) {
                 UINT event=HIWORD(wp);
-                bool instant=(id==MICROPHONE || id==SYSTEMAUDIO) && event==BN_CLICKED;
+                bool instant=(id==MICROPHONE || id==SYSTEMAUDIO || id==PRIORITIZE) && event==BN_CLICKED;
                 instant=instant || ((id==FPS || id==QUALITY || id==ENCODER || id==RESOLUTION || id==MICDEVICE) && event==CBN_SELCHANGE);
                 if(id==MICROPHONE && event==BN_CLICKED) EnableWindow(GetDlgItem(h,MICDEVICE),SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty());
                 if(instant) { autoApplySettings(); return 0; }
@@ -257,7 +267,7 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             }
             if(id==RECORD || id==STOP || id==SAVE || id==REPLAY) {
                 if(id==RECORD) applySettings(false);
-                for(int button:{RECORD,STOP,SAVE,REPLAY,BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,button),FALSE);
+                for(int button:{RECORD,STOP,SAVE,REPLAY,BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO,PRIORITIZE}) EnableWindow(GetDlgItem(h,button),FALSE);
                 commandPending=true; engine->send(id,id==RECORD?settings:Settings{}); setText(STATUS,L"Working...");
             } else if(id==BROWSE) browse(); else if(id==OPEN) { fs::create_directories(settings.folder); ShellExecuteW(h,L"open",settings.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); }
             return 0;
@@ -269,7 +279,7 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(!shuttingDown) {
                 EnableWindow(GetDlgItem(h,RECORD),!u->recording&&!u->busy); EnableWindow(GetDlgItem(h,STOP),u->recording&&!u->busy); EnableWindow(GetDlgItem(h,SAVE),u->replay&&u->buffered&&!u->busy); EnableWindow(GetDlgItem(h,REPLAY),!u->busy);
                 SendDlgItemMessageW(h,REPLAY,BM_SETCHECK,u->replay?BST_CHECKED:BST_UNCHECKED,0);
-                for(int id:{BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,id),!u->busy);
+                for(int id:{BROWSE,FOLDER,DURATION,FPS,QUALITY,DISPLAY,ENCODER,HKREC,HKSTOP,HKSAVE,RESOLUTION,MICROPHONE,SYSTEMAUDIO,PRIORITIZE}) EnableWindow(GetDlgItem(h,id),!u->busy);
                 EnableWindow(GetDlgItem(h,MICDEVICE),!u->busy&&SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty());
             } return 0;
         }
@@ -321,6 +331,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     settings.seconds=std::clamp(get(L"Seconds",120),4,3600); settings.fps=get(L"FPS",30);
     if(std::find(std::begin(frameRates),std::end(frameRates),settings.fps)==std::end(frameRates)) settings.fps=30;
     settings.resolution=std::clamp(get(L"Resolution",0),0,4); settings.microphone=get(L"Microphone",0)!=0; settings.systemAudio=get(L"SystemAudio",1)!=0;
+    settings.prioritizeRecording=get(L"PrioritizeRecording",0)!=0;
     wchar_t mic[4096]; GetPrivateProfileStringW(L"Settings",L"MicId",L"",mic,4096,configPath.c_str()); settings.micId=mic;
     settings.quality=get(L"Quality",26); if(settings.quality!=22 && settings.quality!=30) settings.quality=26;
     settings.display=std::clamp(get(L"Display",0),0,15); settings.encoder=std::clamp(get(L"Encoder",0),0,4);

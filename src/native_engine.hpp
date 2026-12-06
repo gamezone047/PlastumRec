@@ -46,6 +46,7 @@ class Engine {
     std::wstring state() const {
         auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Record":L"Replay stopped - Save replay or Record again"):L"Ready");
         if(capture) s+=L" | "+capture->encoderName+L" | "+capture->frameRate();
+        if(capture && cfg.prioritizeRecording) s+=capture->priorityActive()?L" | GPU priority on":L" | GPU priority unavailable";
         s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
@@ -134,7 +135,7 @@ class Engine {
                     if(!replay) { recordingPath=outputPath(L"Recording"); waitingKey=true; }
                     recording=true; capture->keyframe();
                 }
-            } else trim();
+            } else { if(capture) capture->prioritize(cfg.prioritizeRecording); trim(); }
             publish(restart && resume?(replay?L"Live settings applied - replay buffer restarted | ":L"Live settings applied - continuing in a new MP4 | ")+state():L"Settings saved automatically | "+state());
         }
         else if(c.action==REPLAY) {

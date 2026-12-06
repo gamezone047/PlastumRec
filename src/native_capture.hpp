@@ -43,6 +43,30 @@ inline void check(HRESULT hr,const char* operation) {
     if(FAILED(hr)) { char code[32]; sprintf_s(code," (0x%08lX)",(unsigned long)hr); throw std::runtime_error(std::string(operation)+code); }
 }
 inline int64_t clockTime() { LARGE_INTEGER n,f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f); return (int64_t)((long double)n.QuadPart*second/f.QuadPart); }
+// Opt-in, process-scoped GPU priority. CPU priority and OS settings are untouched.
+class CaptureGpuPriority {
+    using Set=LONG(WINAPI*)(HANDLE,int);
+    Set set=nullptr; int previous=2; bool changed=false,enabled=false;
+public:
+    void apply(bool requested) {
+        if(!requested) {
+            if(changed) set(GetCurrentProcess(),previous);
+            changed=enabled=false; return;
+        }
+        if(enabled) return;
+        auto module=GetModuleHandleW(L"gdi32.dll"); if(!module) return;
+        auto get=reinterpret_cast<LONG(WINAPI*)(HANDLE,int*)>(GetProcAddress(module,"D3DKMTGetProcessSchedulingPriorityClass"));
+        set=reinterpret_cast<Set>(GetProcAddress(module,"D3DKMTSetProcessSchedulingPriorityClass"));
+        if(!get || !set || get(GetCurrentProcess(),&previous)!=0) return;
+        enabled=previous>=5; // D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (GPU only).
+        if(!enabled && set(GetCurrentProcess(),5)==0) enabled=changed=true;
+    }
+    ~CaptureGpuPriority() { apply(false); }
+    bool active() const { return enabled; }
+    explicit CaptureGpuPriority(bool requested=false) { apply(requested); }
+    CaptureGpuPriority(const CaptureGpuPriority&)=delete;
+    CaptureGpuPriority& operator=(const CaptureGpuPriority&)=delete;
+};
 struct Packet {
     std::shared_ptr<std::vector<uint8_t>> data;
     int64_t time=0, duration=0;
@@ -160,6 +184,8 @@ class Desktop {
     ComPtr<ID3D11RenderTargetView> cursorTarget;
     GpuCursor pointer;
     UINT sourceWidth=0,sourceHeight=0;
+    ComPtr<IDXGIDevice> schedulingDevice;
+    INT originalGpuPriority=0;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
     RECT desktop{}; bool haveFrame=false,ownsFrame=false;
 public:
@@ -170,6 +196,7 @@ public:
         UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create capture GPU device");
         ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi),"Access DXGI device"); ComPtr<IDXGIAdapter> adapter; check(dxgi->GetAdapter(&adapter),"Get display adapter");
+        schedulingDevice=dxgi; dxgi->GetGPUThreadPriority(&originalGpuPriority);
         ComPtr<IDXGIOutput> out; check(adapter->EnumOutputs(cfg.display,&out),"Selected display is unavailable");
         DXGI_OUTPUT_DESC od{}; check(out->GetDesc(&od),"Read display dimensions"); desktop=od.DesktopCoordinates;
         ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable"); check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
@@ -207,6 +234,7 @@ public:
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
     }
     ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
+    void prioritize(bool enabled) { schedulingDevice->SetGPUThreadPriority(enabled?7:originalGpuPriority); }
     bool frame() {
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         int64_t profileStart=clockTime(),profileAcquired=0,profileCursor=0;
@@ -271,6 +299,9 @@ class NvEncoder {
         NV_ENC_OUTPUT_PTR bitstream=nullptr;
         NV_ENC_INPUT_PTR mapped=nullptr;
         HANDLE complete=nullptr; bool eventRegistered=false;
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        ComPtr<ID3D11Query> copyDone;
+#endif
     };
     // Fixed pool absorbs GPU scheduling latency without growing with session length.
     std::array<Slot,8> slots;
@@ -316,6 +347,9 @@ public:
         require(api.nvEncGetEncodePresetConfigEx(encoder,NV_ENC_CODEC_HEVC_GUID,NV_ENC_PRESET_P4_GUID,NV_ENC_TUNING_INFO_LOW_LATENCY,&preset),"Read NVIDIA HEVC preset");
         NV_ENC_CONFIG config=preset.presetCfg; config.version=NV_ENC_CONFIG_VER; config.profileGUID=NV_ENC_HEVC_PROFILE_MAIN_GUID; config.gopLength=cfg.fps*2; config.frameIntervalP=1;
         config.rcParams.rateControlMode=NV_ENC_PARAMS_RC_VBR; config.rcParams.averageBitRate=0; config.rcParams.maxBitRate=0; config.rcParams.targetQuality=(uint8_t)cfg.quality; config.rcParams.enableLookahead=0;
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        fprintf(stderr,"NVENC config: AQ %u, temporal AQ %u, multipass %d, lookahead %u, reorder %d\n",config.rcParams.enableAQ,config.rcParams.enableTemporalAQ,int(config.rcParams.multiPass),config.rcParams.enableLookahead,config.frameIntervalP);
+#endif
         config.encodeCodecConfig.hevcConfig.repeatSPSPPS=1; config.encodeCodecConfig.hevcConfig.idrPeriod=cfg.fps*2;
         config.encodeCodecConfig.hevcConfig.sliceMode=0; config.encodeCodecConfig.hevcConfig.sliceModeData=0;
         auto& vui=config.encodeCodecConfig.hevcConfig.hevcVUIParameters; vui.colourDescriptionPresentFlag=1; vui.videoSignalTypePresentFlag=1; vui.videoFormat=(NV_ENC_VUI_VIDEO_FORMAT)5; vui.colourPrimaries=(NV_ENC_VUI_COLOR_PRIMARIES)1; vui.transferCharacteristics=(NV_ENC_VUI_TRANSFER_CHARACTERISTIC)1; vui.colourMatrix=(NV_ENC_VUI_MATRIX_COEFFS)1; vui.videoFullRangeFlag=0;
@@ -332,6 +366,10 @@ public:
         for(size_t i=0;i<capacity;++i) {
             auto& slot=slots[i]; D3D11_TEXTURE2D_DESC td{}; desktop.output->GetDesc(&td);
             check(desktop.device->CreateTexture2D(&td,nullptr,&slot.texture),"Create queued encoder texture");
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+            D3D11_QUERY_DESC query{}; query.Query=D3D11_QUERY_EVENT;
+            check(desktop.device->CreateQuery(&query,&slot.copyDone),"Create GPU diagnostic query");
+#endif
             NV_ENC_REGISTER_RESOURCE resource{}; resource.version=NV_ENC_REGISTER_RESOURCE_VER; resource.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX; resource.resourceToRegister=slot.texture.Get(); resource.width=width; resource.height=height; resource.bufferFormat=NV_ENC_BUFFER_FORMAT_NV12; resource.bufferUsage=NV_ENC_INPUT_IMAGE;
             require(api.nvEncRegisterResource(encoder,&resource),"Register GPU capture texture"); slot.registered=resource.registeredResource;
             NV_ENC_CREATE_BITSTREAM_BUFFER buffer{}; buffer.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER; require(api.nvEncCreateBitstreamBuffer(encoder,&buffer),"Create compressed video buffer"); slot.bitstream=buffer.bitstreamBuffer;
@@ -343,11 +381,24 @@ public:
             }
         }
     }
-    bool ready() const { return pending<capacity; }
+    bool ready() const {
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        static int64_t lastCheck=0;
+        if(pending==capacity && clockTime()-lastCheck>5*second) {
+            BOOL complete=FALSE; auto status=context->GetData(slots[head].copyDone.Get(),&complete,sizeof(complete),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            fprintf(stderr,"Full queue: oldest input GPU copy complete=%d (query result %ld)\n",int(complete),long(status)); lastCheck=clockTime();
+        }
+#endif
+        return pending<capacity;
+    }
     void encode(Desktop& desktop,int64_t time,bool key) {
         if(!ready()) throw std::runtime_error("NVIDIA encode queue is full");
         auto& slot=slots[(head+pending)%capacity];
-        context->CopyResource(slot.texture.Get(),desktop.output.Get()); context->Flush();
+        context->CopyResource(slot.texture.Get(),desktop.output.Get());
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+        context->End(slot.copyDone.Get());
+#endif
+        context->Flush();
         NV_ENC_MAP_INPUT_RESOURCE mapped{}; mapped.version=NV_ENC_MAP_INPUT_RESOURCE_VER; mapped.registeredResource=slot.registered;
         require(api.nvEncMapInputResource(encoder,&mapped),"Map GPU frame");
         slot.mapped=mapped.mappedResource;
@@ -599,6 +650,7 @@ public:
 };
 
 class Pipeline {
+    CaptureGpuPriority gpuPriority; // Destroyed after the device and encoder.
     Settings cfg; Receiver receiver; std::unique_ptr<Desktop> desktop; std::unique_ptr<NvEncoder> nv; std::unique_ptr<WindowsVideo> windows; std::unique_ptr<AudioMixer> mic;
     int64_t origin=0,lastSlot=-1,lastKey=-second*10; bool force=true; bool timing=false;
     HANDLE multimediaTask=nullptr;
@@ -606,11 +658,14 @@ class Pipeline {
     double measuredFps=0;
 #ifdef PLASTUMREC_CAPTURE_PROFILE
     int64_t audioTicks=0,desktopTicks=0,encoderTicks=0;
+    uint64_t wakeCount=0,slotSkips=0,queueSkips=0;
+    int64_t previousTick=0,maxTickGap=0;
 #endif
 public:
     std::wstring encoderName;
-    Pipeline(const Settings& s,Receiver callback):cfg(s),receiver(std::move(callback)) {
+    Pipeline(const Settings& s,Receiver callback):gpuPriority(s.prioritizeRecording),cfg(s),receiver(std::move(callback)) {
         desktop=std::make_unique<Desktop>(cfg);
+        desktop->prioritize(gpuPriority.active());
         if(cfg.encoder==0 || cfg.encoder==1) {
             try { nv=std::make_unique<NvEncoder>(); nv->init(*desktop,cfg); encoderName=L"NVIDIA NVENC"; }
             catch(...) { nv.reset(); if(cfg.encoder==1) throw; }
@@ -624,6 +679,13 @@ public:
     ~Pipeline() { if(multimediaTask) AvRevertMmThreadCharacteristics(multimediaTask); if(timing) timeEndPeriod(1); }
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
     void keyframe() { force=true; }
+    void prioritize(bool enabled) {
+        if(!enabled) desktop->prioritize(false);
+        gpuPriority.apply(enabled);
+        if(enabled) desktop->prioritize(gpuPriority.active());
+        cfg.prioritizeRecording=enabled;
+    }
+    bool priorityActive() const { return gpuPriority.active(); }
     int64_t waitTime() const {
         // Absolute frame slots prevent cumulative sleep/encode drift. Service
         // audio and asynchronous encoders at least every 10 ms; retry a stalled
@@ -640,6 +702,7 @@ public:
     void tick() {
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         int64_t entered=clockTime();
+        ++wakeCount; if(previousTick) maxTickGap=std::max(maxTickGap,entered-previousTick); previousTick=entered;
 #endif
         if(nv) nv->poll(receiver);
         if(mic) mic->tick(); if(windows) windows->poll();
@@ -647,7 +710,18 @@ public:
         audioTicks+=clockTime()-entered;
 #endif
         int64_t now=clockTime()-origin,slot=now*cfg.fps/second;
-        if(slot<=lastSlot || (nv && !nv->ready()) || (windows && !windows->ready())) return;
+        if(slot<=lastSlot) {
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+            ++slotSkips;
+#endif
+            return;
+        }
+        if((nv && !nv->ready()) || (windows && !windows->ready())) {
+#ifdef PLASTUMREC_CAPTURE_PROFILE
+            ++queueSkips;
+#endif
+            return;
+        }
         if(!desktop->frame()) return;
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         int64_t frameDone=clockTime(); desktopTicks+=frameDone-origin-now;
@@ -662,6 +736,8 @@ public:
             measuredFps=double(metricFrames)*second/(now-metricStart);
 #ifdef PLASTUMREC_CAPTURE_PROFILE
             fprintf(stderr,"Capture stage ms/frame: audio %.2f, desktop %.2f, encoder %.2f\n",double(audioTicks)/metricFrames/10000,double(desktopTicks)/metricFrames/10000,double(encoderTicks)/metricFrames/10000);
+            fprintf(stderr,"Pacing: wakes %llu, early %llu, queue-full %llu, max tick gap %.2f ms\n",wakeCount,slotSkips,queueSkips,double(maxTickGap)/10000);
+            wakeCount=slotSkips=queueSkips=0; maxTickGap=0;
             audioTicks=desktopTicks=encoderTicks=0;
 #endif
             metricFrames=0; metricStart=now;
