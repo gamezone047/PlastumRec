@@ -44,9 +44,8 @@ class Engine {
         return cfg.folder/(std::wstring(prefix)+L"_"+stamp()+L"_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(++serial)+L".mp4");
     }
     std::wstring state() const {
-        auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Record":L"Replay stopped - Save replay or Record again"):L"Ready");
+        auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Start":L"Replay stopped - Save replay or Start again"):L"Ready");
         if(capture) s+=L" | "+capture->encoderName+L" | "+capture->frameRate();
-        if(capture && cfg.prioritizeRecording) s+=capture->priorityActive()?L" | GPU priority on":L" | GPU priority unavailable";
         s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
@@ -124,7 +123,7 @@ class Engine {
     }
     void handle(const Command& c) {
         if(c.action==APPLY) {
-            bool restart=cfg.fps!=c.cfg.fps || cfg.resolution!=c.cfg.resolution || cfg.display!=c.cfg.display || cfg.quality!=c.cfg.quality || cfg.encoder!=c.cfg.encoder || cfg.microphone!=c.cfg.microphone || cfg.systemAudio!=c.cfg.systemAudio || ((cfg.microphone || c.cfg.microphone) && cfg.micId!=c.cfg.micId);
+            bool restart=cfg.fps!=c.cfg.fps || cfg.resolution!=c.cfg.resolution || cfg.quality!=c.cfg.quality || cfg.encoder!=c.cfg.encoder || cfg.microphone!=c.cfg.microphone || cfg.systemAudio!=c.cfg.systemAudio || ((cfg.microphone || c.cfg.microphone) && cfg.micId!=c.cfg.micId);
             bool resume=recording;
             if(restart && recording) stopRecording(true);
             cfg=c.cfg;
@@ -135,8 +134,8 @@ class Engine {
                     if(!replay) { recordingPath=outputPath(L"Recording"); waitingKey=true; }
                     recording=true; capture->keyframe();
                 }
-            } else { if(capture) capture->prioritize(cfg.prioritizeRecording); trim(); }
-            publish(restart && resume?(replay?L"Live settings applied - replay buffer restarted | ":L"Live settings applied - continuing in a new MP4 | ")+state():L"Settings saved automatically | "+state());
+            } else { trim(); }
+            publish(restart && resume?(replay?L"Live settings applied - replay buffer restarted | ":L"Live settings applied - continuing in a new MP4 | ")+state():L"Settings saved | "+state());
         }
         else if(c.action==REPLAY) {
             bool resume=recording; if(resume) stopRecording(true);

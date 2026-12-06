@@ -22,22 +22,18 @@ inline LRESULT CALLBACK procedure(HWND h,UINT message,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(h,message,wp,lp);
 }
-inline void position(int display) {
-    RECT rect{0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
-    Microsoft::WRL::ComPtr<IDXGIFactory1> factory; Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter; Microsoft::WRL::ComPtr<IDXGIOutput> output;
-    if(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0,&adapter)) && SUCCEEDED(adapter->EnumOutputs((UINT)display,&output))) {
-        DXGI_OUTPUT_DESC desc{}; output->GetDesc(&desc); rect=desc.DesktopCoordinates;
-    }
-    if(window) SetWindowPos(window,HWND_TOPMOST,rect.left+8,rect.top+8,112,44,SWP_NOACTIVATE);
+inline void position() {
+    MONITORINFO info{sizeof(info)}; GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&info);
+    if(window) SetWindowPos(window,HWND_TOPMOST,info.rcMonitor.left+8,info.rcMonitor.top+8,112,44,SWP_NOACTIVATE);
 }
-inline void create(HINSTANCE instance,int display) {
+inline void create(HINSTANCE instance) {
     WNDCLASSW cls{}; cls.hInstance=instance; cls.lpfnWndProc=procedure; cls.lpszClassName=L"PlastumRecRecordingIndicator";
     RegisterClassW(&cls);
     font=CreateFontW(-34,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,NONANTIALIASED_QUALITY,0,L"Consolas");
     window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,cls.lpszClassName,L"PlastumRec rec",WS_POPUP,8,8,112,44,nullptr,nullptr,instance,nullptr);
     SetLayeredWindowAttributes(window,RGB(0,0,0),255,LWA_COLORKEY);
     SetWindowDisplayAffinity(window,0x00000011); // WDA_EXCLUDEFROMCAPTURE: HUD stays out of saved video.
-    position(display); ShowWindow(window,SW_HIDE);
+    position(); ShowWindow(window,SW_HIDE);
 }
 inline void tick(bool active) {
     recording=active;

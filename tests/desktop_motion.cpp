@@ -30,7 +30,7 @@ LRESULT CALLBACK patternWindow(HWND h,UINT message,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(h,message,wp,lp);
 }
 int wmain(int argc,wchar_t** argv) {
-    if(argc!=2 && argc!=3) return 2;
+    if(argc!=2) return 2;
     SetProcessDPIAware();
     struct Runtime {
         Runtime() { native::check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"COM"); timeBeginPeriod(1); }
@@ -39,7 +39,7 @@ int wmain(int argc,wchar_t** argv) {
     std::thread producer;
     try {
         Settings cfg; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=false;
-        native::CaptureGpuPriority priority(argc==3); native::Desktop desktop(cfg); desktop.prioritize(priority.active()); native::NvEncoder encoder; encoder.init(desktop,cfg);
+        native::Desktop desktop(cfg); native::NvEncoder encoder; encoder.init(desktop,cfg);
         RECT bounds=desktop.testBounds(); startTime=native::clockTime();
         producer=std::thread([bounds] {
             WNDCLASSW cls{}; cls.hInstance=GetModuleHandleW(nullptr); cls.lpfnWndProc=patternWindow; cls.lpszClassName=L"PlastumRecMotionFixture"; RegisterClassW(&cls);

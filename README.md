@@ -23,21 +23,23 @@ Keep the executable in a writable folder to save settings and install updates. R
 
 ## Use
 
-1. Select the destination with **Browse**.
-2. Choose display, resolution, FPS, video quality, and encoder. Defaults are Native resolution, 30 FPS, Balanced quality. Presets include 720p, 1080p, 1440p, and 4K; rates are 24, 30, 60, and 120 FPS.
-3. **Include system audio** is enabled by default and captures the default Windows playback device. Optionally enable **Include microphone audio** and select an input. It is off by default. Windows' default communications input is listed first when available.
-4. Set replay length in seconds: `120` means two minutes. Range: 4–3600 seconds.
-5. Settings apply and save automatically: dropdowns and audio toggles immediately, typed values after a 500 ms pause. There is no Apply button. **Record** also reads the current controls before starting. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. Each successful save consumes that footage: the next clip begins after the previous saved clip, with no overlapping source frames. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
+1. Select the destination with **Browse**, then choose resolution, FPS, video quality, and encoder. The Windows **primary display** is always captured, using its owning graphics adapter. Old Display settings are ignored. Defaults are Native resolution, 30 FPS, Balanced quality, and Auto — hardware preferred.
+2. **Reply Mode** is the prominent mode checkbox (label as requested). The colored badge shows **RECORD MODE** or **REPLAY MODE**. Changing the mode does not start an idle recorder. Each launch begins in Record mode.
+3. In **Record mode**, one full-width **Record / Stop** button starts and finishes a normal MP4. Save replay is hidden.
+4. In **Replay mode**, **Start / Stop** controls the rolling RAM buffer and **Save replay** exports the retained footage. Replay length is editable only in this mode (4–3600 seconds). Save is enabled only with footage available. Stop preserves the buffer; Start begins a fresh buffer. Each successful save consumes its interval so subsequent saved clips do not overlap.
+5. **Include system audio** is on by default. **Include microphone audio** is optional and off by default. Both are mixed into a single AAC track when enabled.
 
-| Action | Default global shortcut |
+| Action | Default shortcut |
 |---|---|
-| Record | F9 |
-| Stop recording | F10 |
+| Start / Stop in either mode | F9 |
+| Stop only | F10 |
 | Save replay | F11 |
 
-**Prioritize recording** is an optional checkbox beside system audio, off by default. When enabled, PlastumRec requests real-time GPU scheduling for its own process and raises the capture device's GPU priority. This can reduce capture stalls when a game occupies the GPU, but may reduce game FPS. It changes no CPU priority or persistent Windows setting. Toggle it live without restarting capture or clearing replay history; the choice saves automatically. Disabling it or ending capture restores the previous priority. Idle/armed replay does not request the boost. If Windows or the driver refuses the request, recording continues and the status says **GPU priority unavailable**. The app does not request administrator elevation.
+Settings still save and apply live, without an Apply button or a permanent explanatory label. Dropdowns and audio toggles apply immediately; typed values apply after a 500 ms pause. Custom hotkeys and the existing encoder choice are preserved. Duplicate or conflicting shortcuts are rejected. The main button and F9 both toggle capture; F10 remains a stop-only shortcut. Repeated commands are ignored while a capture command is pending.
 
-The old Ctrl+Shift+F9/F10/F11 defaults migrate to F9/F10/F11 on upgrade; custom shortcuts are preserved. Click a shortcut field and press a new combination; it saves automatically. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Settings stay editable during capture, including replay mode. Switching between normal and replay capture finalizes any manual file and starts fresh in the selected mode. Changing display, resolution, FPS, quality, encoder, or audio safely finalizes the current manual MP4 and continues in a new file, or restarts the replay buffer. These changes can cause a brief capture gap. Save wanted replay footage before making those changes. Replay-length changes trim the existing history without restarting; hotkeys and destination apply without interrupting capture. A new destination affects subsequently created files, not a file already recording. Invalid partial text edits leave the last valid settings active and show a status message. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
+Changing resolution, FPS, quality, encoder, or audio safely finalizes the manual file and continues in a new MP4, or restarts replay history. Changing modes during capture continues in the new mode. Save wanted replay footage before changing capture format or mode. Replay length, destination, and shortcuts update without restarting capture. A new destination affects subsequently created files. Invalid partial text edits leave the last valid settings active. Closing finalizes manual recording and discards unsaved replay.
+
+The recording-priority option and its GPU scheduling changes have been removed. Legacy PrioritizeRecording and Display entries are ignored and removed on the next settings save. Normal Windows GPU scheduling is used.
 
 ## Encoding and memory
 
@@ -58,7 +60,7 @@ Saved replay begins on a keyframe within the requested interval. It never exceed
 ## Limitations
 
 - Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
-- Display number is the DXGI output index on the default graphics adapter, starting at zero; it can differ from Windows Settings numbering. Capture across additional GPU adapters is unsupported. Rotated displays require the newer Windows capture path and have not been tested on rotated hardware.
+- Capture follows the Windows primary monitor and selects its owning DXGI adapter. Secondary displays cannot be selected. Multi-adapter selection is implemented but has only been tested on the available hardware. Rotated displays require the newer Windows capture path and have not been tested on rotated hardware.
 - HDR tone mapping, webcam video, region capture, and automatic Windows startup are not implemented.
 - Locked desktops, protected content, display changes, and disconnected devices can interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
 - MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
@@ -95,7 +97,7 @@ The standalone folder was checked before replay saving: only the EXE and setting
 
 ## Recording indicator
 
-A small red **rec** indicator appears at the top-left of the selected display only while capture is running (manual recording or replay capture). It is hidden on startup, while replay is merely armed, and after Stop. The FPS counter has been removed. The indicator is click-through, does not take focus, remains visible when the recorder is minimized, and is excluded from recording on supported Windows versions.
+A small red **rec** indicator appears at the top-left of the primary display only while capture is running (manual recording or replay capture). It is hidden on startup, while replay is merely armed, and after Stop. The FPS counter has been removed. The indicator is click-through, does not take focus, remains visible when the recorder is minimized, and is excluded from recording on supported Windows versions.
 
 This is a desktop overlay. It stays above normal, windowed 3D, and borderless-fullscreen windows, but cannot reliably cover exclusive-fullscreen games, protected surfaces, other topmost overlays, or the secure desktop.
 
@@ -103,7 +105,7 @@ This is a desktop overlay. It stays above normal, windowed 3D, and borderless-fu
 
 Repository: https://github.com/gamezone047/PlastumRec
 
-The app checks the latest published stable GitHub Release at startup and once per hour. **Check updates** checks immediately. A higher numeric `vMAJOR.MINOR.PATCH` version with an asset named exactly `PlastumRec.exe` is downloaded over HTTPS. The expected asset URL is restricted to this repository; its GitHub SHA-256 digest and size are checked, and the executable must be Windows x64. No GitHub token is stored in the app. Offline/rate-limited checks leave recording available.
+The app checks the latest published stable GitHub Release once at startup. There is no hourly polling or Check updates button. Restart the app to check again. A higher numeric `vMAJOR.MINOR.PATCH` version with an asset named exactly `PlastumRec.exe` is downloaded over HTTPS. The expected asset URL is restricted to this repository; its GitHub SHA-256 digest and size are checked, and the executable must be Windows x64. No GitHub token is stored in the app. Offline/rate-limited checks leave recording available.
 
 Installation waits until no capture or unsaved replay is active. The new EXE waits for the current process to exit, replaces it, restarts the app, and removes the old backup. INI settings and saved videos are preserved. No installer or admin rights are required in a writable folder. Publishing access to the repository controls which binaries the app trusts. Binaries are not Authenticode-signed.
 
@@ -113,7 +115,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.6.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.7.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -171,3 +173,11 @@ py -3 .\tests\verify_motion.py G:\Codex\Temp\motion.mp4 --ffmpeg G:\Codex\Temp\p
 .\build\MotionTest.exe G:\Codex\Temp\alternating.mp4
 py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating --ffmpeg G:\Codex\Temp\plastumrec-test-tools\ffmpeg.exe
 ```
+
+### v1.7.0 checks
+
+- One capture action in Record mode; two in Replay mode. Mode badge, button text/width, Save visibility and gating, and duration availability are covered by hidden-control tests.
+- Actual button and F9 start/stop routing, F10 stop with retained replay, live audio/settings, non-overlapping saves, and startup-only updater completion are exercised with isolated tests.
+- Recording-priority code was removed, not merely hidden. Tests check that capture leaves GPU and CPU priority unchanged. Old priority/display keys are retired when settings save.
+- Primary monitor selection enumerates adapters and matches the Windows monitor handle; it does not assume DXGI output zero. The recording indicator also uses the primary monitor.
+- `UiPreview.exe` renders the application's own hidden controls to development-only PNGs for layout review. No installed EXE is launched or replaced during release validation.

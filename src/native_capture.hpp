@@ -44,30 +44,6 @@ inline void check(HRESULT hr,const char* operation) {
     if(FAILED(hr)) { char code[32]; sprintf_s(code," (0x%08lX)",(unsigned long)hr); throw std::runtime_error(std::string(operation)+code); }
 }
 inline int64_t clockTime() { LARGE_INTEGER n,f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f); return (int64_t)((long double)n.QuadPart*second/f.QuadPart); }
-// Opt-in, process-scoped GPU priority. CPU priority and OS settings are untouched.
-class CaptureGpuPriority {
-    using Set=LONG(WINAPI*)(HANDLE,int);
-    Set set=nullptr; int previous=2; bool changed=false,enabled=false;
-public:
-    void apply(bool requested) {
-        if(!requested) {
-            if(changed) set(GetCurrentProcess(),previous);
-            changed=enabled=false; return;
-        }
-        if(enabled) return;
-        auto module=GetModuleHandleW(L"gdi32.dll"); if(!module) return;
-        auto get=reinterpret_cast<LONG(WINAPI*)(HANDLE,int*)>(GetProcAddress(module,"D3DKMTGetProcessSchedulingPriorityClass"));
-        set=reinterpret_cast<Set>(GetProcAddress(module,"D3DKMTSetProcessSchedulingPriorityClass"));
-        if(!get || !set || get(GetCurrentProcess(),&previous)!=0) return;
-        enabled=previous>=5; // D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (GPU only).
-        if(!enabled && set(GetCurrentProcess(),5)==0) enabled=changed=true;
-    }
-    ~CaptureGpuPriority() { apply(false); }
-    bool active() const { return enabled; }
-    explicit CaptureGpuPriority(bool requested=false) { apply(requested); }
-    CaptureGpuPriority(const CaptureGpuPriority&)=delete;
-    CaptureGpuPriority& operator=(const CaptureGpuPriority&)=delete;
-};
 struct Packet {
     std::shared_ptr<std::vector<uint8_t>> data;
     int64_t time=0, duration=0;
@@ -186,8 +162,6 @@ class Desktop {
     ComPtr<ID3D11RenderTargetView> cursorTarget;
     GpuCursor pointer;
     UINT sourceWidth=0,sourceHeight=0,frameNumber=0;
-    ComPtr<IDXGIDevice> schedulingDevice;
-    INT originalGpuPriority=0;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
     RECT desktop{}; bool haveFrame=false,ownsFrame=false,freshFrame=false;
     uint64_t freshFrames=0;
@@ -200,11 +174,24 @@ public:
     UINT width=0,height=0;
     Desktop(const Settings& cfg) {
         UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create capture GPU device");
-        ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi),"Access DXGI device"); ComPtr<IDXGIAdapter> adapter; check(dxgi->GetAdapter(&adapter),"Get display adapter");
-        schedulingDevice=dxgi; dxgi->GetGPUThreadPriority(&originalGpuPriority);
-        ComPtr<IDXGIOutput> out; check(adapter->EnumOutputs(cfg.display,&out),"Selected display is unavailable");
-        DXGI_OUTPUT_DESC od{}; check(out->GetDesc(&od),"Read display dimensions"); desktop=od.DesktopCoordinates;
+        // Find the DXGI output for the Windows primary monitor, even when it
+        // belongs to a non-default GPU. Output index zero is not necessarily primary.
+        HMONITOR primary=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
+        ComPtr<IDXGIFactory1> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"Enumerate graphics adapters");
+        ComPtr<IDXGIAdapter1> adapter; ComPtr<IDXGIOutput> out; DXGI_OUTPUT_DESC od{};
+        for(UINT ai=0; !out; ++ai) {
+            ComPtr<IDXGIAdapter1> candidate;
+            HRESULT hr=factory->EnumAdapters1(ai,&candidate); if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics adapter");
+            for(UINT oi=0;;++oi) {
+                ComPtr<IDXGIOutput> outputCandidate; hr=candidate->EnumOutputs(oi,&outputCandidate);
+                if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics output");
+                DXGI_OUTPUT_DESC desc{}; check(outputCandidate->GetDesc(&desc),"Read display dimensions");
+                if(desc.AttachedToDesktop && desc.Monitor==primary) { adapter=candidate; out=outputCandidate; od=desc; break; }
+            }
+        }
+        if(!out) throw std::runtime_error("The primary display is unavailable.");
+        check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create primary-display capture device");
+        ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi),"Access DXGI device"); desktop=od.DesktopCoordinates;
         UINT sourceW=desktop.right-desktop.left,sourceH=desktop.bottom-desktop.top;
 #ifndef PLASTUMREC_TEST_LEGACY
         graphics.start(dxgi.Get(),od.Monitor);
@@ -248,7 +235,6 @@ public:
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
     }
     ~Desktop() { graphics.close(); if(ownsFrame) duplication->ReleaseFrame(); }
-    void prioritize(bool enabled) { schedulingDevice->SetGPUThreadPriority(enabled?7:originalGpuPriority); }
     bool fresh() const { return freshFrame; }
 #ifdef PLASTUMREC_TEST_PATTERN
     uint64_t testFreshFrames() const { return freshFrames; }
@@ -693,7 +679,6 @@ public:
 };
 
 class Pipeline {
-    CaptureGpuPriority gpuPriority; // Destroyed after the device and encoder.
     Settings cfg; Receiver receiver; std::unique_ptr<Desktop> desktop; std::unique_ptr<NvEncoder> nv; std::unique_ptr<WindowsVideo> windows; std::unique_ptr<AudioMixer> mic;
     int64_t origin=0,lastSlot=-1,lastKey=-second*10; bool force=true; bool timing=false;
     HANDLE multimediaTask=nullptr;
@@ -706,9 +691,8 @@ class Pipeline {
 #endif
 public:
     std::wstring encoderName;
-    Pipeline(const Settings& s,Receiver callback):gpuPriority(s.prioritizeRecording),cfg(s),receiver(std::move(callback)) {
+    Pipeline(const Settings& s,Receiver callback):cfg(s),receiver(std::move(callback)) {
         desktop=std::make_unique<Desktop>(cfg);
-        desktop->prioritize(gpuPriority.active());
         if(cfg.encoder==0 || cfg.encoder==1) {
             try { nv=std::make_unique<NvEncoder>(); nv->init(*desktop,cfg); encoderName=L"NVIDIA NVENC"; }
             catch(...) { nv.reset(); if(cfg.encoder==1) throw; }
@@ -722,13 +706,6 @@ public:
     ~Pipeline() { if(multimediaTask) AvRevertMmThreadCharacteristics(multimediaTask); if(timing) timeEndPeriod(1); }
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
     void keyframe() { force=true; }
-    void prioritize(bool enabled) {
-        if(!enabled) desktop->prioritize(false);
-        gpuPriority.apply(enabled);
-        if(enabled) desktop->prioritize(gpuPriority.active());
-        cfg.prioritizeRecording=enabled;
-    }
-    bool priorityActive() const { return gpuPriority.active(); }
     int64_t waitTime() const {
         // Absolute frame slots prevent cumulative sleep/encode drift. Service
         // audio and asynchronous encoders at least every 10 ms; retry a stalled
