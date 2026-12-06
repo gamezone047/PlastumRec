@@ -1,0 +1,102 @@
+# PlastumRec
+
+Native Windows C++17 display recorder with a generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit.
+
+## Standalone executable
+
+Run `standalone\PlastumRec.exe`. Copy **just that file** wherever you want to keep it. No installer, FFmpeg, extracted libraries, image files, or Visual C++ runtime installation is needed. It uses Windows components and the installed graphics driver.
+
+Normal recording writes only:
+
+- `plastumrec.ini` beside the executable, for settings.
+- MP4 recordings and saved replays in your chosen destination.
+
+Keep the executable in a writable folder to save settings and install updates. Replay stays in RAM: no temporary clips, buffer directories, or logs. Updates temporarily create `.update.exe`, `.replacement.exe`, and `.previous.exe` files beside the app and clean them up after replacement. The app creates the chosen destination directory if necessary. No capture is uploaded.
+
+## Use
+
+1. Select the destination with **Browse**.
+2. Choose display, resolution, FPS, video quality, and encoder. Defaults are Native resolution, 30 FPS, Balanced quality. Presets include 720p, 1080p, 1440p, and 4K; rates are 24, 30, 60, and 120 FPS.
+3. Optionally enable **Include microphone audio** and select an input. It is off by default. Windows' default communications input is listed first when available.
+4. Set replay length in seconds: `120` means two minutes. Range: 4–3600 seconds.
+5. Apply settings. **Record** starts recording; **Stop** finishes its MP4. **Enable replay buffer** selects replay mode without starting capture. Press **Record** to begin continuously retaining the last selected seconds in RAM. **Save replay** writes those moments to MP4 and keeps capturing. **Stop** pauses capture and retains the buffer for saving; Record starts a fresh buffer. With replay unchecked, Record/Stop creates a normal full-length MP4.
+
+| Action | Default global shortcut |
+|---|---|
+| Record | Ctrl+Shift+F9 |
+| Stop recording | Ctrl+Shift+F10 |
+| Save replay | Ctrl+Shift+F11 |
+
+Click a shortcut field, press a new combination, then Apply. Conflicting or duplicate shortcuts are rejected. Shortcuts work while minimized. Stop capture before changing settings. Applying settings or changing replay mode discards the paused buffer. Save it first if wanted. Closing the app finalizes the manual recording and discards unsaved replay. Replay starts disabled each launch.
+
+## Encoding and memory
+
+Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. Optional microphone audio uses WASAPI and AAC stereo, 48 kHz, 128 kbps. Microphone-off files have no audio track. System/game audio is not captured.
+
+Auto first tries direct NVIDIA NVENC, then Windows Media Foundation HEVC encoders. NVIDIA capture, scaling, and color conversion use GPU D3D11 textures. Windows HEVC fallback availability depends on installed Windows codecs and driver support; it uses CPU staging for encoder input. Intel, AMD, and Windows software choices are provided, but are not bundled codecs and are not guaranteed on every machine. Unsupported configurations report an error in the status line.
+
+High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
+
+A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
+
+Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time.
+
+## Limitations
+
+- Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
+- Display number is the DXGI output index on the default graphics adapter, starting at zero; it can differ from Windows Settings numbering. Rotated displays and capture across additional GPU adapters are unsupported.
+- HDR tone mapping, system audio, webcam video, region capture, and automatic Windows startup are not implemented.
+- Locked desktops, protected content, display changes, and disconnected devices can interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
+- MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
+
+## Build
+
+Install Visual Studio / Build Tools with **Desktop development with C++** and a Windows SDK:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+Compiles C++17 with optimization, `/W4`, static C++ runtime, embedded manifest, artwork, icon, and license notices into `bin\PlastumRec.exe`. That file is also standalone. Alternatively:
+
+```powershell
+cmake -S . -B build-cmake -A x64
+cmake --build build-cmake --config Release
+```
+
+`third_party/nvEncodeAPI.h` is NVIDIA's MIT-licensed API header, version 12.1. `third_party/minimp4.h` is the CC0 MP4 muxer; its HEVC configuration record is patched to carry encoder SPS profile/tier/level information and 4:2:0 metadata. Neither requires a shipped DLL. Notices are embedded and available through **About**. See `third_party/NOTICES.txt` for source locations and terms.
+
+Brand sources are in `assets`; `GENERATION.md` records their generation prompts. `scripts/build-icon.ps1` produces the multi-resolution Windows icon from `icon-generated.png`.
+
+## Validation
+
+Native smoke tests cover 720p/30 without audio and 1080p/60 with AAC microphone capture. Interactive tests cover the standalone UI, RAM replay, Record/Stop/Save hotkeys, and replay arming without capture, Record starting RAM capture, Stop preserving the buffer, and saving after Stop. Completed outputs are probed and fully decoded using development-only FFmpeg tools; the application does not invoke them.
+
+```powershell
+.\scripts\build-smoke.ps1
+.\scripts\verify-clips.ps1 -Folder 'G:\path\to\test-clips' -ToolsDirectory 'G:\path\to\development-tools'
+```
+
+The standalone folder was checked before replay saving: only the EXE and settings file existed, and the selected output folder remained empty while replay ran. The executable imports Windows system libraries only and needs no accompanying runtime DLLs. Updater tests cover numeric versions, draft/prerelease exclusion, allowed release URLs, SHA-256 verification, and invalid executables.
+
+## FPS overlay
+
+A click-through, non-activating overlay appears at the top-left of the selected display. It stays above normal, windowed 3D, and borderless-fullscreen windows. Green means idle and shows the display refresh rate; red means capture is active and shows achieved capture FPS, updated approximately once per second. It remains visible when the recorder is minimized and is excluded from recording on supported Windows versions.
+
+This is a desktop overlay, not a graphics API hook. It cannot reliably cover exclusive-fullscreen games, protected surfaces, other topmost overlays, or the secure desktop. Use borderless fullscreen for overlay visibility. The idle value is **not the game's rendering FPS**.
+
+## Automatic updates and publishing
+
+Repository: https://github.com/gamezone047/PlastumRec
+
+The app checks the latest published stable GitHub Release at startup and once per hour. **Check updates** checks immediately. A higher numeric `vMAJOR.MINOR.PATCH` version with an asset named exactly `PlastumRec.exe` is downloaded over HTTPS. The expected asset URL is restricted to this repository; its GitHub SHA-256 digest and size are checked, and the executable must be Windows x64. No GitHub token is stored in the app. Offline/rate-limited checks leave recording available.
+
+Installation waits until no capture or unsaved replay is active. The new EXE waits for the current process to exit, replaces it, restarts the app, and removes the old backup. INI settings and saved videos are preserved. No installer or admin rights are required in a writable folder. Publishing access to the repository controls which binaries the app trusts. Binaries are not Authenticode-signed.
+
+To publish a new build:
+
+1. Update `PLASTUMREC_VERSION` in `src/version.hpp`, build and test, then commit and push to `main`.
+2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
+3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
+
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The initial release is v1.1.0; older pre-updater builds need this EXE installed manually once.

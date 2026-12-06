@@ -1,0 +1,5 @@
+#include <windows.h>
+201 RCDATA "assets/header-banner.png"
+202 ICON "assets/app-generated.ico"
+203 RCDATA "assets/logo-generated.png"
+204 RCDATA "third_party/NOTICES.txt"

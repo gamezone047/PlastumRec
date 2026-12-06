@@ -1,0 +1,158 @@
+#pragma once
+#include "native_capture.hpp"
+#include <future>
+#include "fps_overlay.hpp"
+
+struct Command { int action; Settings cfg; };
+class Engine {
+    std::mutex mutex; std::condition_variable cv; std::deque<Command> queue; std::thread worker;
+    Settings cfg; std::unique_ptr<native::Pipeline> capture; std::unique_ptr<native::Mp4> recordingFile;
+    std::deque<native::Packet> video,audio;
+    bool replay=false,recording=false,waitingKey=false,ramLimited=false;
+    int64_t recordStart=0; size_t bufferedBytes=0;
+    static constexpr size_t memoryLimit=512ull*1024*1024;
+    std::filesystem::path recordingPath;
+    std::future<std::filesystem::path> exportJob;
+    unsigned serial=0;
+    int bufferWidth=0,bufferHeight=0;
+    int fpsFrames=0;
+    int64_t fpsStart=0;
+    void publish(std::wstring text) { report(std::move(text),recording,replay,false,!video.empty()); }
+    std::filesystem::path outputPath(const wchar_t* prefix) {
+        if(!std::filesystem::exists(cfg.folder)) std::filesystem::create_directories(cfg.folder);
+        if(std::filesystem::space(cfg.folder).available<64ull*1024*1024) throw std::runtime_error("Not enough space in the save folder.");
+        return cfg.folder/(std::wstring(prefix)+L"_"+stamp()+L"_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(++serial)+L".mp4");
+    }
+    std::wstring state() const {
+        auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Record":L"Replay stopped - Save replay or Record again"):L"Ready");
+        if(capture) s+=L" | "+capture->encoderName;
+        s+=cfg.microphone?L" | Mic on":L" | Mic off";
+        if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
+        return s;
+    }
+    void trim() {
+        if(video.empty()) return;
+        int64_t cutoff=video.back().time-int64_t(cfg.seconds)*native::second;
+        for(;;) {
+            size_t next=1; while(next<video.size() && !video[next].key) ++next;
+            if(next>=video.size()) break;
+            bool timeExpired=video[next].time<=cutoff;
+            if(!timeExpired && bufferedBytes<=memoryLimit) break;
+            if(!timeExpired) ramLimited=true;
+            int64_t first=video[next].time;
+            while(next--) { bufferedBytes-=video.front().data->size(); video.pop_front(); }
+            while(!audio.empty() && audio.front().time<first) { bufferedBytes-=audio.front().data->size(); audio.pop_front(); }
+        }
+    }
+    void accept(native::Packet packet) {
+        if(packet.audio) {
+            bufferedBytes+=packet.data->size(); audio.push_back(packet);
+            if(recordingFile && packet.time>=recordStart) recordingFile->put(packet);
+        } else {
+            ++fpsFrames;
+            auto now=native::clockTime();
+            if(now-fpsStart>=native::second) {
+                fpsOverlay::captured=(int)std::lround((double)fpsFrames*native::second/(now-fpsStart));
+                fpsFrames=0; fpsStart=now;
+            }
+            if(!video.empty()) video.back().duration=packet.time-video.back().time;
+            bufferedBytes+=packet.data->size(); video.push_back(packet);
+            if(waitingKey && packet.key) {
+                recordingFile=std::make_unique<native::Mp4>(recordingPath,(int)capture->width(),(int)capture->height(),cfg.fps,cfg.microphone);
+                recordStart=packet.time; waitingKey=false;
+                for(const auto& a:audio) if(a.time>=recordStart) recordingFile->put(a);
+            }
+            if(recordingFile && packet.time>=recordStart) recordingFile->put(packet);
+        }
+        trim();
+    }
+    void startCapture() {
+        if(capture) return;
+        video.clear(); audio.clear(); bufferedBytes=0; ramLimited=false;
+        fpsFrames=0; fpsStart=native::clockTime(); fpsOverlay::captured=0;
+        capture=std::make_unique<native::Pipeline>(cfg,[this](native::Packet packet){accept(std::move(packet));});
+        bufferWidth=(int)capture->width(); bufferHeight=(int)capture->height();
+    }
+    void endCapture(bool keepBuffer=false) {
+        if(capture) { capture->finish(); capture.reset(); }
+        if(!keepBuffer) { video.clear(); audio.clear(); bufferedBytes=0; }
+    }
+    void stopRecording() {
+        if(!recording) return;
+        endCapture(replay);
+        if(recordingFile) { recordingFile->finish(); recordingFile.reset(); }
+        bool hadFrame=!waitingKey; waitingKey=false; recording=false;
+        publish(replay?state():hadFrame?L"Saved "+recordingPath.filename().wstring()+L" | "+state():L"Recording stopped before a frame was available.");
+    }
+    void saveReplay() {
+        if(exportJob.valid()) throw std::runtime_error("A replay is already being saved. Wait for it to finish.");
+        if(video.empty()) throw std::runtime_error("Replay is warming up; wait for the first keyframe.");
+        int64_t cutoff=video.back().time+video.back().duration-int64_t(cfg.seconds)*native::second; size_t begin=0;
+        // Start on a keyframe within the requested interval, never before it.
+        while(begin<video.size() && (!video[begin].key || video[begin].time<cutoff)) ++begin;
+        if(begin==video.size()) throw std::runtime_error("Wait for a replay keyframe.");
+        int64_t start=video[begin].time,finish=video.back().time+video.back().duration;
+        std::vector<native::Packet> packets(video.begin()+begin,video.end());
+        for(const auto& a:audio) if(a.time>=start && a.time<finish) packets.push_back(a);
+        std::stable_sort(packets.begin(),packets.end(),[](const auto& a,const auto& b){return a.time<b.time;});
+        auto path=outputPath(L"Replay"); int width=bufferWidth,height=bufferHeight,fps=cfg.fps; bool mic=cfg.microphone;
+        exportJob=std::async(std::launch::async,[packets=std::move(packets),path,width,height,fps,mic] {
+            native::Mp4 file(path,width,height,fps,mic);
+            for(const auto& p:packets) file.put(p);
+            file.finish(); return path;
+        });
+        publish(L"Saving replay from memory...");
+    }
+    void handle(const Command& c) {
+        if(c.action==APPLY) { if(capture) throw std::runtime_error("Stop capture before changing settings."); cfg=c.cfg; video.clear(); audio.clear(); bufferedBytes=0; publish(L"Settings applied. Press Record to start capture."); }
+        else if(c.action==REPLAY) {
+            if(recording) throw std::runtime_error("Stop capture before changing replay mode.");
+            replay=!replay; video.clear(); audio.clear(); bufferedBytes=0; publish(state());
+        } else if(c.action==RECORD && !recording) {
+            startCapture();
+            if(!replay) { recordingPath=outputPath(L"Recording"); waitingKey=true; }
+            recording=true; capture->keyframe(); publish(state());
+        } else if(c.action==STOP) stopRecording();
+        else if(c.action==SAVE) saveReplay();
+    }
+    void run() {
+        HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED); HRESULT mf=MFStartup(MF_VERSION);
+        bool quit=false,exitFailed=false; int64_t lastStatus=0;
+        while(!quit) {
+            Command c{}; bool has=false;
+            { std::unique_lock<std::mutex> lock(mutex); cv.wait_for(lock,capture?1ms:100ms,[&]{return !queue.empty();}); if(!queue.empty()) { c=queue.front(); queue.pop_front(); has=true; } }
+            try {
+                if(has && c.action==-1) {
+                    quit=true;
+                    stopRecording(); if(capture) endCapture();
+                    if(exportJob.valid()) exportJob.get();
+                } else {
+                    native::check(com,"Initialize Windows recording thread"); native::check(mf,"Initialize Windows media services");
+                    if(has) { handle(c); lastStatus=native::clockTime(); }
+                    if(capture) capture->tick();
+                    if(exportJob.valid() && exportJob.wait_for(0ms)==std::future_status::ready) {
+                        try { auto path=exportJob.get(); publish(L"Saved "+path.filename().wstring()+L" | "+state()); }
+                        catch(const std::exception& e) { publish(L"Replay save failed: "+wide(e.what())); }
+                        lastStatus=native::clockTime();
+                    }
+                    if(capture && native::clockTime()-lastStatus>5*native::second) { publish(state()); lastStatus=native::clockTime(); }
+                }
+            } catch(const std::exception& e) {
+                if(quit) exitFailed=true;
+                // A failed replay export does not stop the live capture.
+                if(!(has && c.action==SAVE)) {
+                    capture.reset();
+                    if(recordingFile) { try { recordingFile->finish(); } catch(...) {} recordingFile.reset(); }
+                    recording=false; replay=false; waitingKey=false; video.clear(); audio.clear(); bufferedBytes=0;
+                }
+                publish(L"Error: "+wide(e.what())); lastStatus=native::clockTime();
+            }
+        }
+        if(SUCCEEDED(mf)) MFShutdown(); if(SUCCEEDED(com)) CoUninitialize();
+        PostMessageW(windowHandle,WM_EXITREADY,exitFailed?1:0,0);
+    }
+public:
+    Engine(Settings s):cfg(std::move(s)) { worker=std::thread([this]{run();}); }
+    ~Engine() { if(worker.joinable()) worker.join(); }
+    void send(int action,Settings s={}) { { std::lock_guard<std::mutex> lock(mutex); queue.push_back({action,std::move(s)}); } cv.notify_one(); }
+};
