@@ -45,7 +45,7 @@ class Engine {
     }
     std::wstring state() const {
         auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Start":L"Replay stopped - Save replay or Start again"):L"Ready");
-        if(capture) s+=L" | "+capture->encoderName+L" | "+capture->frameRate();
+        if(capture) s+=L" | "+capture->frameRate();
         s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
@@ -197,7 +197,7 @@ class Engine {
         PostMessageW(windowHandle,WM_EXITREADY,exitFailed?1:0,0);
     }
 public:
-    Engine(Settings s):cfg(std::move(s)) { worker=std::thread([this]{run();}); }
+    Engine(Settings s):cfg(std::move(s)) { replay=cfg.replayMode; worker=std::thread([this]{run();}); }
     ~Engine() { if(worker.joinable()) worker.join(); }
     void send(int action,Settings s={}) { { std::lock_guard<std::mutex> lock(mutex); queue.push_back({action,std::move(s)}); } wake.signal(); }
 };

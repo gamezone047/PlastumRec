@@ -23,8 +23,8 @@ Keep the executable in a writable folder to save settings and install updates. R
 
 ## Use
 
-1. Select the destination with **Browse**, then choose resolution, FPS, video quality, and encoder. The Windows **primary display** is always captured, using its owning graphics adapter. Old Display settings are ignored. Defaults are Native resolution, 30 FPS, Balanced quality, and Auto — hardware preferred.
-2. The large two-position switch selects **Record mode** on the left or **Replay mode** on the right. The selected half is highlighted. Click the desired side, use Left/Right while focused, or press Space to toggle. Clicking the selected mode does nothing. Changing the mode does not start an idle recorder. Each launch begins in Record mode.
+1. Select the destination with **Browse**, then choose resolution, FPS, and video quality. The Windows **primary display** is always captured, using its owning graphics adapter. Old Display settings are ignored. Defaults are Native resolution, 30 FPS, and Balanced quality.
+2. The large two-position switch selects **Record mode** on the left or **Replay mode** on the right. The selected half is highlighted. Click the desired side, use Left/Right while focused, or press Space to toggle. Clicking the selected mode does nothing. Changing the mode does not start an idle recorder. The selected mode is remembered between launches. Restoring Replay mode leaves the buffer idle until Start is pressed.
 3. In **Record mode**, one full-width **Record / Stop** button starts and finishes a normal MP4. Save replay is hidden.
 4. In **Replay mode**, **Start / Stop** controls the rolling RAM buffer and **Save replay** exports the retained footage. Replay length is editable only in this mode (4–3600 seconds). Save is enabled only with footage available. Stop preserves the buffer; Start begins a fresh buffer. Each successful save consumes its interval so subsequent saved clips do not overlap.
 5. **Include system audio** is on by default. **Include microphone audio** is optional and off by default. Both are mixed into a single AAC track when enabled.
@@ -32,12 +32,11 @@ Keep the executable in a writable folder to save settings and install updates. R
 | Action | Default shortcut |
 |---|---|
 | Start / Stop in either mode | F9 |
-| Stop only | F10 |
 | Save replay | F11 |
 
-Settings still save and apply live, without an Apply button or a permanent explanatory label. Dropdowns and audio toggles apply immediately; typed values apply after a 500 ms pause. Custom hotkeys and the existing encoder choice are preserved. Duplicate or conflicting shortcuts are rejected. The main button and F9 both toggle capture; F10 remains a stop-only shortcut. Repeated commands are ignored while a capture command is pending.
+Settings still save and apply live, without an Apply button or a permanent explanatory label. Dropdowns and audio toggles apply immediately; typed values apply after a 500 ms pause. Custom Start/Stop and Save replay shortcuts are preserved. Duplicate or conflicting shortcuts are rejected. The main button and F9 both toggle capture. Repeated commands are ignored while a capture command is pending.
 
-Changing resolution, FPS, quality, encoder, or audio safely finalizes the manual file and continues in a new MP4, or restarts replay history. Changing modes during capture continues in the new mode. Save wanted replay footage before changing capture format or mode. Replay length, destination, and shortcuts update without restarting capture. A new destination affects subsequently created files. Invalid partial text edits leave the last valid settings active. Closing finalizes manual recording and discards unsaved replay.
+Changing resolution, FPS, quality, or audio safely finalizes the manual file and continues in a new MP4, or restarts replay history. Changing modes during capture continues in the new mode. Save wanted replay footage before changing capture format or mode. Replay length, destination, and shortcuts update without restarting capture. A new destination affects subsequently created files. Invalid partial text edits leave the last valid settings active. Closing finalizes manual recording and discards unsaved replay.
 
 The recording-priority option and its GPU scheduling changes have been removed. Legacy PrioritizeRecording and Display entries are ignored and removed on the next settings save. Normal Windows GPU scheduling is used.
 
@@ -45,7 +44,7 @@ The recording-priority option and its GPU scheduling changes have been removed. 
 
 Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio uses WASAPI loopback capture on the default Windows playback device selected when recording starts. Optional microphone capture uses the selected input. Both sources are aligned to the video clock and mixed into one AAC stereo track at 48 kHz / 128 kbps. When both sources are enabled, each is reduced to 70% before mixing, with clipping protection. The unchecked microphone option does not open or capture the microphone endpoint. Record uses the current checkbox state even when Apply was not pressed. Disable both audio options for video-only files. If Windows or another app monitors microphone audio into the playback device (for example, Listen to this device), that monitored sound is already part of system audio; turn off that external monitoring to exclude it. Silence from either source does not stall the other. Restart capture if the playback device changes; audio routed to a different device or protected/exclusive playback might not be captured.
 
-Auto first tries direct NVIDIA NVENC, then Windows Media Foundation HEVC encoders. NVIDIA capture, scaling, and color conversion use GPU D3D11 textures. Windows HEVC fallback availability depends on installed Windows codecs and driver support; it uses CPU staging for encoder input. Intel, AMD, and Windows software choices are provided, but are not bundled codecs and are not guaranteed on every machine. Unsupported configurations report an error in the status line.
+
 
 High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved submission rate, target, and new capture-frame delivery rate (for example, `60.0/60 FPS; 59.8 fresh`), refreshed about every five seconds. A large difference indicates that encoded frames are repeating the last available capture image. Fresh counts newly delivered capture frames, not a pixel-change analysis or the game's FPS; static scenes and the desktop compositor can also affect it. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
 
@@ -115,7 +114,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.7.1. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.8.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -186,3 +185,10 @@ py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating 
 ### v1.7.1 checks
 
 - Replaced the mode checkbox and badge with one full-width segmented switch. Tests cover right-side pointer selection, left-arrow selection, selected-mode no-ops, action labels, and capture controls.
+
+
+### v1.8.0 checks
+
+- Removed the separate Stop shortcut field and registration; only Start/Stop and Save replay remain. Existing custom shortcuts retain their original settings keys.
+- The selected mode persists immediately. An isolated engine restart verifies restored Replay mode stays idle, then starts and stops RAM capture correctly.
+- Retired controls and settings are covered by regression tests. Mode switching, capture toggles, remaining hotkeys, live settings, and startup-only updates remain covered.
