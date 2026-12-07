@@ -71,10 +71,46 @@ void verifyEncoded(const wchar_t* path) {
     encoder.drain(receive); output.finish(); require(count==240,"Brightness change lost encoded frames");
     std::cout<<"PASS: one encoder produced240 frames across live100/50/150/100percent changes\n";
 }
+void verifyConversionCache() {
+    Settings settings; settings.fps=30; settings.resolution=1; settings.microphone=settings.systemAudio=false;
+    native::Desktop desktop(settings); desktop.testSolid(0xff808080u);
+    require(desktop.frame(),"Initial cached-conversion frame unavailable");
+    auto original=desktop.readNV12(); auto converted=desktop.testConvertedFrames();
+    desktop.testSetFresh(false);
+    for(unsigned repeat=0;repeat<20;++repeat) require(desktop.frame(),"Repeated cached-conversion frame unavailable");
+    require(desktop.testConvertedFrames()==converted,"Unchanged source was repeatedly converted");
+    require(desktop.readNV12()==original,"Reused NV12 image changed without a source update");
+    desktop.setBrightness(50); require(desktop.frame(),"Brightness cache invalidation lost the held frame");
+    require(!desktop.fresh(),"Held source incorrectly reported a fresh source image");
+    require(desktop.testConvertedFrames()==++converted,"Brightness update did not reconvert exactly one held frame");
+    auto dark=desktop.readNV12(); auto center=size_t(desktop.height/2)*desktop.width+desktop.width/2;
+    require(dark[center]+40<original[center],"Brightness did not darken the held source image");
+    desktop.setBrightness(50); require(desktop.frame(),"Unchanged brightness lost the held frame");
+    require(desktop.testConvertedFrames()==converted && desktop.readNV12()==dark,"Unchanged brightness reconverted or changed output");
+    desktop.setBrightness(100); require(desktop.frame(),"Neutral brightness cache invalidation failed");
+    require(desktop.testConvertedFrames()==++converted && desktop.readNV12()==original,"Neutral brightness did not restore the held image");
+    const auto bounds=desktop.testBounds(); POINT point{bounds.left+64,bounds.top+64};
+    auto arrow=LoadCursorW(nullptr,IDC_ARROW); require(arrow!=nullptr,"Cannot load test cursor resource");
+    desktop.testCursor(arrow,point,true); require(desktop.frame(),"Cursor appearance lost the held frame");
+    require(desktop.testConvertedFrames()==++converted,"Cursor appearance did not invalidate conversion");
+    auto withCursor=desktop.readNV12(); require(withCursor!=original,"Cursor appearance did not change output pixels");
+    require(desktop.frame(),"Stationary cursor lost the held frame");
+    require(desktop.testConvertedFrames()==converted,"Stationary cursor reconverted unchanged source");
+    point.x+=80; desktop.testCursor(arrow,point,true); require(desktop.frame(),"Cursor movement lost the held frame");
+    require(desktop.testConvertedFrames()==++converted && desktop.readNV12()!=withCursor,"Cursor movement did not update output");
+    desktop.testCursor(arrow,point,false); require(desktop.frame(),"Cursor removal lost the held frame");
+    require(desktop.testConvertedFrames()==++converted && desktop.readNV12()==original,"Cursor removal did not restore source pixels");
+    desktop.testSolid(0xff404040u); desktop.testSetFresh(true); require(desktop.frame(),"New source image lost after cache reuse");
+    require(desktop.testConvertedFrames()==++converted && desktop.readNV12()!=original,"Fresh source did not invalidate cached output");
+    std::cout<<"PASS: held-frame NV12 reuse, live50/100percent brightness, cursor appearance/movement/removal, and fresh-source invalidation\n";
+}
 }
 int wmain(int argc,wchar_t** argv) {
-    if(argc!=2) { std::cerr<<"Usage: BrightnessTest output.mp4\n"; return 2; }
+    if(argc!=2) { std::cerr<<"Usage: BrightnessTest output.mp4 | --conversion-cache\n"; return 2; }
     bool com=false;
-    try { native::check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"Initialize brightness test COM"); com=true; verifyPixels(); verifyEncoded(argv[1]); CoUninitialize(); return 0; }
+    try { native::check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"Initialize brightness test COM"); com=true;
+        if(std::wstring(argv[1])==L"--conversion-cache") verifyConversionCache();
+        else { verifyPixels(); verifyEncoded(argv[1]); }
+        CoUninitialize(); return 0; }
     catch(const std::exception& error) { std::cerr<<error.what()<<std::endl; if(com) CoUninitialize(); return 1; }
 }

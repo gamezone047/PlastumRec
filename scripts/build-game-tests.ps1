@@ -20,7 +20,7 @@ cd /d "$OutputDirectory"
 "@
 if (!$SkipFixture) {
     $command += [Environment]::NewLine + @"
-cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN "$root\tests\game_fixture.cpp" /Fe:"$OutputDirectory\GameFixture.exe" /link user32.lib d3d11.lib d3d12.lib dxgi.lib winmm.lib
+cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN "$root\tests\game_fixture.cpp" /Fe:"$OutputDirectory\GameFixture.exe" /link user32.lib d3d11.lib d3d12.lib d3dcompiler.lib dxgi.lib winmm.lib
 if errorlevel 1 exit /b 1
 "@
 }

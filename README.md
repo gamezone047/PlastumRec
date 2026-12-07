@@ -60,7 +60,11 @@ The capture helper supports 64-bit DirectX 11 and DirectX 12 SDR applications us
 
 When those border-control APIs are absent (including the tested Windows 10 system), the previous `PrintWindow` compatibility path remains available, except for Dota 2. That legacy method can cause some applications to visibly flicker, so it is never used for `dota2.exe`. Dota 2 uses direct capture or permitted border-free Windows capture; if neither starts, the app reports a compatibility error. Selecting DirectX 11 and restarting Dota 2 may enable direct capture, but it does not guarantee success. A successful compatibility choice is remembered for that running window during the recorder session, so Stop/Start does not repeat the failed helper startup. None of these methods falls back to capturing the desktop.
 
-Window copying runs on a separate worker with three reusable image buffers. A slow or unresponsive application cannot indefinitely block the recorder's Stop command. Capture stops if image delivery hangs, preserving any completed replay. A minimized game may pause image delivery. Compatibility depends on the application's rendering behavior; some games return black or stale images or do not support window copying. It uses CPU image transfer before GPU scaling/encoding, so its maximum fresh-image rate may be below the selected output FPS. The native 1440p WoW probe delivered about 48 different images per second on the tested system; this is not a guarantee of 60 FPS or support for every game.
+Window copying runs on a separate worker with reusable image buffers and at most one completed image waiting for the recorder. It stops making requests while the recorder has an unread image, rather than repeatedly copying frames that will be discarded. After a synchronous copy, it leaves at least the same amount of time for recovery before the next request. Fast copies can still reach the selected FPS; expensive copies automatically run less often to reduce their impact on gameplay. This limits the worker's copy duty, not the game's total GPU usage or FPS loss.
+
+A slow or unresponsive application cannot indefinitely block the recorder's Stop command. Capture stops if image delivery hangs, preserving any completed replay. A minimized game may pause image delivery. Compatibility depends on the application's rendering behavior; some games return black or stale images or do not support window copying. It uses CPU image transfer before GPU scaling/encoding, so its fresh-image rate can be below the selected output FPS. **Gameplay takes priority in this fallback:** a 60 FPS file can contain repeated images when copying the game is expensive. In one synthetic test, this safeguard reduced fresh recording images from approximately 56 to 26 per second. Direct game capture does not use this recovery delay. A specific improvement in gameplay FPS has not been verified in WoW.
+
+GPU-aware Windows HEVC encoders receive a fixed pool of GPU textures directly. Encoders that reject this setup retry memory input with a reused transfer texture. NVIDIA's direct encoder remains available automatically. Unchanged images reuse their converted output until the source, cursor or brightness changes, avoiding repeated full-frame GPU processing.
 
 The fixed encoder queue keeps memory independent of session length, and Stop drains completed output. A replay includes the latest completed frames. Game rendering, capture transfer, scaling, and encoding still share available hardware resources, so the selected FPS is a target, not a guarantee. A successful decode or a file reporting 60 FPS alone does not establish smooth motion; direct-capture validation must check the changing image contents as well.
 
@@ -288,4 +292,24 @@ Silent development checks keep fixtures entirely outside the virtual desktop and
 .\scripts\build-hud-test.ps1
 .\scripts\test-hud.ps1
 .\scripts\test-compatibility-gate.ps1
+```
+
+### v2.0.5 performance work and checks
+
+- Limited synchronous window-copy work with consumer backpressure and a recovery interval after each copy. A deterministic test replaces only the system-call boundary with a slow synchronous service on an owned offscreen window: it verified no unnecessary calls while paused, recovery gaps of at least 31 ms, 26 distinct copied frames, stale-frame rejection on resume and a 0.15 ms Stop. This test simulates a slow source; it does not measure WoW gameplay.
+- Removed a redundant GPU flush before the encoder's existing submission and reused the CPU compatibility path's readback texture. Shared-texture ownership flushes remain in place.
+- Added pooled GPU input to compatible Windows HEVC encoders. Fixed asynchronous encoder unlock ordering and wait for an explicit drain-complete event rather than assuming pending frames finish within 200 ms. GPU input, forced memory input and simulated GPU-setup rejection each encoded and decoded exactly 120 correctly ordered test frames. Input submission averaged 0.70 ms/frame on the GPU path versus 3.86 ms/frame with memory input in this isolated test; these figures are not gameplay FPS measurements.
+- Verified converted-image reuse with byte-identical NV12 output and no additional conversion for 20 unchanged frames. Brightness changes, cursor appearance/movement/removal and new source images invalidated the cache correctly, without manipulating the user's cursor.
+- Silent animated DX11 recording decoded 601 distinct images in 601 frames. The final window-copy test decoded 601 frames with 264 distinct images and no repeated-image run longer than three frames. The slower fresh-image rate is the deliberate fallback trade-off described above.
+- Off/on/recovery game-fixture benchmarks did not reproduce the reported gameplay FPS drop. Background variation was substantial, so no numerical gameplay FPS improvement is claimed. Real gameplay and long sessions still need confirmation; zero-overhead recording is not promised.
+
+Development checks (all test outputs stay on G:):
+
+```powershell
+.\scripts\build-window-copy-budget-test.ps1
+.\scripts\test-window-copy-budget.ps1
+.\scripts\build-windows-encoder-test.ps1
+.\scripts\build-recording-overhead.ps1
+.\scripts\test-recording-overhead.ps1 -Backend auto
+.\scripts\test-recording-overhead.ps1 -Backend window-copy
 ```

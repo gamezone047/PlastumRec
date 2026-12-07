@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -18,6 +19,17 @@ namespace {
 UINT requestedWidth=640,requestedHeight=360;
 bool resized=false,closeRequested=false;
 bool tenBit=false;
+unsigned gpuSteps=0;
+int fixtureFps=60;
+FILE* frameLog=nullptr;
+unsigned environmentNumber(const wchar_t* name,unsigned fallback,unsigned maximum) {
+    wchar_t text[32]{}; DWORD size=GetEnvironmentVariableW(name,text,DWORD(std::size(text)));
+    if(!size) return fallback;
+    if(size>=std::size(text)) throw std::runtime_error("Invalid numeric fixture environment setting");
+    wchar_t* end=nullptr; unsigned long value=wcstoul(text,&end,10);
+    if(!*text || *text==L'-' || !end || *end || value>maximum) throw std::runtime_error("Out-of-range numeric fixture environment setting");
+    return unsigned(value);
+}
 void check(HRESULT hr,const char* operation) {
     if(FAILED(hr)) { char value[160]; sprintf_s(value,"%s (0x%08lX)",operation,(unsigned long)hr); throw std::runtime_error(value); }
 }
@@ -51,6 +63,34 @@ class Dx11 final:public Renderer {
     ComPtr<ID3D11DeviceContext1> context;
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<ID3D11VertexShader> vertex;
+    ComPtr<ID3D11PixelShader> pixel;
+    ComPtr<ID3D11Buffer> constants;
+    std::array<ComPtr<ID3D11Query>,2> complete;
+    std::array<bool,2> submitted{};
+    void makeWorkload() {
+        if(!gpuSteps) return;
+        const char source[]=R"HLSL(
+cbuffer Work : register(b0) { uint iterations; float phase; float2 padding; };
+float4 vertex(uint id : SV_VertexID) : SV_Position {
+    float2 uv=float2((id<<1)&2,id&2); return float4(uv*float2(2,-2)+float2(-1,1),0,1);
+}
+float4 pixel(float4 position : SV_Position) : SV_Target {
+    float3 value=frac(float3(position.xy/2048,phase)*float3(0.73,0.91,0.61));
+    [loop] for(uint i=0;i<iterations;++i)
+        value=frac(sin(value.yzx*float3(12.9898,78.233,37.719)+value.zxy+float(i)*0.0001)*43758.5453);
+    return float4(value,1);
+})HLSL";
+        ComPtr<ID3DBlob> vs,ps,errors;
+        check(D3DCompile(source,sizeof(source)-1,"FixtureWorkload",nullptr,nullptr,"vertex","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vs,&errors),"Compile fixture vertex shader");
+        check(D3DCompile(source,sizeof(source)-1,"FixtureWorkload",nullptr,nullptr,"pixel","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&ps,&errors),"Compile fixture pixel shader");
+        check(device->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vertex),"Create fixture vertex shader");
+        check(device->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&pixel),"Create fixture pixel shader");
+        D3D11_BUFFER_DESC bd{}; bd.ByteWidth=16; bd.Usage=D3D11_USAGE_DEFAULT; bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        check(device->CreateBuffer(&bd,nullptr,&constants),"Create fixture workload constants");
+        D3D11_QUERY_DESC qd{}; qd.Query=D3D11_QUERY_EVENT;
+        for(auto& query:complete) check(device->CreateQuery(&qd,&query),"Create fixture completion query");
+    }
     void makeTarget() {
         ComPtr<ID3D11Texture2D> texture; check(swap->GetBuffer(0,IID_PPV_ARGS(&texture)),"DX11 back buffer");
         check(device->CreateRenderTargetView(texture.Get(),nullptr,&target),"DX11 render target");
@@ -67,7 +107,7 @@ public:
         desc.Format=tenBit?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount=2; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
         check(factory->CreateSwapChainForHwnd(device.Get(),window,&desc,nullptr,nullptr,&swap),"DX11 swap chain");
-        factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER); makeTarget();
+        factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER); makeTarget(); makeWorkload();
     }
     void resize(UINT width,UINT height) override {
         if(!width || !height) return;
@@ -75,11 +115,31 @@ public:
         check(swap->ResizeBuffers(2,width,height,DXGI_FORMAT_UNKNOWN,0),"DX11 resize"); makeTarget();
     }
     void present(uint32_t frame) override {
+        auto slot=frame%complete.size();
+        if(gpuSteps && submitted[slot]) {
+            const auto deadline=GetTickCount64()+2000;
+            HRESULT result=S_FALSE;
+            while((result=context->GetData(complete[slot].Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH))==S_FALSE) {
+                if(GetTickCount64()>=deadline) throw std::runtime_error("Fixture workload exceeded two-second GPU completion limit");
+                Sleep(0);
+            }
+            check(result,"Read fixture GPU completion");
+        }
         const float black[]{0,0,0,1},white[]{1,1,1,1};
         context->ClearRenderTargetView(target.Get(),black);
+        if(gpuSteps) {
+            struct { unsigned steps; float phase,padding[2]; } values{gpuSteps,float(frame%1000)/1000,{0,0}};
+            context->UpdateSubresource(constants.Get(),0,nullptr,&values,0,0);
+            auto* buffer=constants.Get(); context->PSSetConstantBuffers(0,1,&buffer);
+            auto* view=target.Get(); context->OMSetRenderTargets(1,&view,nullptr);
+            D3D11_VIEWPORT viewport{0,100,float(requestedWidth),float(requestedHeight-100),0,1}; context->RSSetViewports(1,&viewport);
+            context->IASetInputLayout(nullptr); context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context->VSSetShader(vertex.Get(),nullptr,0); context->PSSetShader(pixel.Get(),nullptr,0); context->Draw(3,0);
+        }
         auto rects=counterRects(frame);
         if(!rects.empty()) context->ClearView(target.Get(),white,rects.data(),UINT(rects.size()));
         check(swap->Present(0,0),"DX11 present");
+        if(gpuSteps) { context->End(complete[slot].Get()); context->Flush(); submitted[slot]=true; }
     }
 };
 class Dx12 final:public Renderer {
@@ -163,6 +223,15 @@ int wmain(int argc,wchar_t** argv) {
         bool autoResize=argc>3 && _wcsicmp(argv[3],L"resize")==0;
         bool filtered=argc>3 && _wcsicmp(argv[3],L"filtered")==0;
         tenBit=argc>3 && _wcsicmp(argv[3],L"tenbit")==0;
+        fixtureFps=int(environmentNumber(L"PLASTUMREC_TEST_FPS",60,1000));
+        gpuSteps=environmentNumber(L"PLASTUMREC_TEST_GPU_STEPS",0,64);
+        if(dx12 && gpuSteps) throw std::runtime_error("Optional GPU workload currently supports the DX11 fixture only");
+        wchar_t timingPath[32768]{};
+        auto timingLength=GetEnvironmentVariableW(L"PLASTUMREC_TEST_FRAMELOG",timingPath,DWORD(std::size(timingPath)));
+        if(timingLength) {
+            if(timingLength>=std::size(timingPath) || _wfopen_s(&frameLog,timingPath,L"wb") || !frameLog) throw std::runtime_error("Cannot create fixture frame timing log");
+            fprintf(frameLog,"qpc,frame,frame_ms,present_ms\n");
+        }
         wchar_t quietValue[8]{};
         bool quiet=GetEnvironmentVariableW(L"PLASTUMREC_TEST_OFFSCREEN",quietValue,DWORD(std::size(quietValue))) && quietValue[0]==L'1';
         int fixtureX=quiet?GetSystemMetrics(SM_XVIRTUALSCREEN)-10000:20;
@@ -191,7 +260,8 @@ int wmain(int argc,wchar_t** argv) {
         if(dx12) renderer=std::make_unique<Dx12>(window); else renderer=std::make_unique<Dx11>(window);
         resized=false; ShowWindow(window,SW_SHOWNOACTIVATE);
         printf("READY pid=%lu hwnd=%llu renderer=%s width=%u height=%u bits=16 bitX=8 bitStep=18 bitWidth=16 bitY=8 bitHeight=80\n",GetCurrentProcessId(),(unsigned long long)(uintptr_t)window,dx12?"DX12":"DX11",requestedWidth,requestedHeight); fflush(stdout);
-        LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency); int64_t start=now(),next=start;
+        LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency); int64_t start=now(),next=start,previous=start;
+        if(frameLog) { printf("TIMING frequency=%lld cap=%d gpuSteps=%u\n",frequency.QuadPart,fixtureFps,gpuSteps); fflush(stdout); }
         uint32_t frames=0; bool done=false,didResize=false;
         while(!done && !closeRequested && now()-start<int64_t(seconds)*frequency.QuadPart) {
             // Some games retrieve only selected queued messages. Sent messages
@@ -203,12 +273,16 @@ int wmain(int argc,wchar_t** argv) {
                 SetWindowPos(window,nullptr,quiet?fixtureX:60,quiet?fixtureY:60,size.right-size.left,size.bottom-size.top,SWP_NOACTIVATE|SWP_NOZORDER); didResize=true;
             }
             if(resized) { renderer->resize(requestedWidth,requestedHeight); resized=false; printf("RESIZED width=%u height=%u\n",requestedWidth,requestedHeight); fflush(stdout); }
-            if(now()<next) { Sleep(1); continue; }
-            renderer->present(frames++); next=start+int64_t(frames)*frequency.QuadPart/60;
+            if(fixtureFps && now()<next) { Sleep(1); continue; }
+            auto before=now(); renderer->present(frames++); auto after=now();
+            if(frameLog) fprintf(frameLog,"%lld,%u,%.6f,%.6f\n",after,frames,double(after-previous)*1000/frequency.QuadPart,double(after-before)*1000/frequency.QuadPart);
+            previous=after;
+            if(fixtureFps) next+=frequency.QuadPart/fixtureFps;
             // Skip overdue deadlines rather than burst frames after a GPU stall.
-            if(next<now()-frequency.QuadPart/60) next=now()+frequency.QuadPart/60;
+            if(fixtureFps && next<after-frequency.QuadPart/fixtureFps) next=after+frequency.QuadPart/fixtureFps;
         }
         printf("DONE frames=%u elapsed=%.3f\n",frames,double(now()-start)/frequency.QuadPart); fflush(stdout);
+        if(frameLog) { fclose(frameLog); frameLog=nullptr; }
         renderer.reset(); if(IsWindow(window)) DestroyWindow(window); timeEndPeriod(1); return 0;
-    } catch(const std::exception& e) { fprintf(stderr,"Fixture error: %s\n",e.what()); if(IsWindow(window)) DestroyWindow(window); timeEndPeriod(1); return 1; }
+    } catch(const std::exception& e) { fprintf(stderr,"Fixture error: %s\n",e.what()); if(frameLog) fclose(frameLog); if(IsWindow(window)) DestroyWindow(window); timeEndPeriod(1); return 1; }
 }

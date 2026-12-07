@@ -170,7 +170,7 @@ class Desktop {
     }
     ComPtr<IDXGIOutputDuplication> duplication;
     ComPtr<ID3D11DeviceContext> context;
-    ComPtr<ID3D11Texture2D> raw, cursor;
+    ComPtr<ID3D11Texture2D> raw, cursor, nv12Staging;
     ComPtr<ID3D11VideoDevice> videoDevice;
     ComPtr<ID3D11VideoContext> videoContext;
     ComPtr<ID3D11VideoProcessorEnumerator> processorEnum;
@@ -189,9 +189,14 @@ class Desktop {
     UINT sourceWidth=0,sourceHeight=0,frameNumber=0;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
     RECT desktop{}; bool haveFrame=false,ownsFrame=false,freshFrame=false;
+    bool converted=false,convertedCursorVisible=false;
+    CURSORINFO convertedCursor{};
+    POINT convertedOrigin{};
     uint64_t freshFrames=0;
 #ifdef PLASTUMREC_TEST_PATTERN
     bool synthetic=false;
+    bool syntheticFresh=true,syntheticCursorOverride=false;
+    CURSORINFO syntheticCursor{sizeof(CURSORINFO)};
 #endif
 public:
     ComPtr<ID3D11Device> device;
@@ -314,6 +319,7 @@ public:
     std::wstring sourceName() const { if(!sourceWindow) return L""; wchar_t title[128]{}; GetWindowTextW(sourceWindow,title,128); return title; }
     void setBrightness(int percent) {
         percent=std::clamp(percent,25,200);
+        if(brightness!=percent) converted=false;
         // Keep the neutral path identical. Allocate this fixed GPU surface
         // only when the user first asks for an adjustment, then reuse it.
         if(percent!=100 && !brightnessImage) {
@@ -336,6 +342,12 @@ public:
     bool testWindowCopy() const { return bool(windowCopy); }
     bool testBorderlessCapture() const { return bool(windowCapture); }
     uint64_t testFreshFrames() const { return freshFrames; }
+    UINT testConvertedFrames() const { return frameNumber; }
+    void testSetFresh(bool fresh) { syntheticFresh=fresh; }
+    void testCursor(HCURSOR cursorHandle,POINT position,bool visible) {
+        syntheticCursorOverride=true; syntheticCursor.hCursor=cursorHandle;
+        syntheticCursor.ptScreenPos=position; syntheticCursor.flags=visible?CURSOR_SHOWING:0;
+    }
     RECT testBounds() const { return desktop; }
     void testFrame(unsigned index) {
         testSolid((index&1)?0xffffffffu:0xff000000u);
@@ -375,7 +387,7 @@ public:
         } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
         }
 #ifdef PLASTUMREC_TEST_PATTERN
-        } else freshFrame=true;
+        } else freshFrame=syntheticFresh;
 #endif
         if(!haveFrame) return false;
         if(freshFrame) ++freshFrames;
@@ -385,8 +397,17 @@ public:
         CURSORINFO ci{sizeof(ci)};
         bool showCursor=(!sourceWindow || GetForegroundWindow()==sourceWindow) && GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
 #ifdef PLASTUMREC_TEST_PATTERN
-        if(synthetic) showCursor=false;
+        if(synthetic) {
+            showCursor=syntheticCursorOverride && (syntheticCursor.flags&CURSOR_SHOWING);
+            if(syntheticCursorOverride) ci=syntheticCursor;
+        }
 #endif
+        // Repeated output frames retain their normal timestamps, but need no
+        // new full-frame GPU processing when the source and cursor are unchanged.
+        if(converted && !freshFrame && showCursor==convertedCursorVisible &&
+            (!showCursor || (ci.hCursor==convertedCursor.hCursor &&
+                ci.ptScreenPos.x==convertedCursor.ptScreenPos.x && ci.ptScreenPos.y==convertedCursor.ptScreenPos.y &&
+                desktop.left==convertedOrigin.x && desktop.top==convertedOrigin.y))) return true;
         if(showCursor) {
 #ifdef PLASTUMREC_CAPTURE_PROFILE
             ++visibleCount;
@@ -404,7 +425,10 @@ public:
         }
         D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.InputFrameOrField=frameNumber; stream.pInputSurface=processed;
         check(videoContext->VideoProcessorBlt(processor.Get(),outputView.Get(),frameNumber++,1,&stream),"Scale desktop frame on GPU");
-        context->Flush();
+        converted=true; convertedCursorVisible=showCursor; convertedCursor=ci;
+        convertedOrigin={desktop.left,desktop.top};
+        // The encoder submits this context after its input copy (or Map).
+        // Flushing here splits the same frame into redundant GPU submissions.
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         copyTicks+=profileAcquired-profileStart; cursorTicks+=profileCursor-profileAcquired; scaleTicks+=clockTime()-profileCursor;
         if(++profileCount==300) {
@@ -415,13 +439,15 @@ public:
         return true;
     }
     std::vector<uint8_t> readNV12() {
-        D3D11_TEXTURE2D_DESC td; output->GetDesc(&td); td.Usage=D3D11_USAGE_STAGING; td.BindFlags=0; td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> staging; check(device->CreateTexture2D(&td,nullptr,&staging),"Create Windows encoder transfer buffer");
-        context->CopyResource(staging.Get(),output.Get()); D3D11_MAPPED_SUBRESOURCE map;
-        check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map),"Read encoder input");
+        if(!nv12Staging) {
+            D3D11_TEXTURE2D_DESC td; output->GetDesc(&td); td.Usage=D3D11_USAGE_STAGING; td.BindFlags=0; td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            check(device->CreateTexture2D(&td,nullptr,&nv12Staging),"Create Windows encoder transfer buffer");
+        }
+        context->CopyResource(nv12Staging.Get(),output.Get()); D3D11_MAPPED_SUBRESOURCE map;
+        check(context->Map(nv12Staging.Get(),0,D3D11_MAP_READ,0,&map),"Read encoder input");
         std::vector<uint8_t> bytes(size_t(width)*height*3/2);
         for(UINT row=0;row<height*3/2;++row) memcpy(bytes.data()+size_t(row)*width,(uint8_t*)map.pData+size_t(row)*map.RowPitch,width);
-        context->Unmap(staging.Get(),0); return bytes;
+        context->Unmap(nv12Staging.Get(),0); return bytes;
     }
 };
 
@@ -578,7 +604,7 @@ public:
 // Shared Media Foundation transform wrapper for AAC and optional Windows HEVC encoders.
 class Transform {
     ComPtr<IMFTransform> transform; ComPtr<IMFMediaEventGenerator> events;
-    DWORD inputId=0,outputId=0; int needInput=0,haveOutput=0; bool async=false,audio=false;
+    DWORD inputId=0,outputId=0; int needInput=0,haveOutput=0; bool async=false,audio=false,drainComplete=false;
     Receiver receive; std::vector<uint8_t> headers;
     bool output() {
         MFT_OUTPUT_STREAM_INFO info{}; check(transform->GetOutputStreamInfo(outputId,&info),"Read encoder output requirements");
@@ -615,11 +641,11 @@ public:
     IMFTransform* get() { return transform.Get(); }
     void attach(ComPtr<IMFTransform> t,bool isAudio,Receiver callback) {
         transform=std::move(t); audio=isAudio; receive=std::move(callback);
-        HRESULT ids=transform->GetStreamIDs(1,&inputId,1,&outputId); if(FAILED(ids) && ids!=E_NOTIMPL) check(ids,"Get encoder stream IDs");
         ComPtr<IMFAttributes> attrs; UINT32 a=0;
         if(SUCCEEDED(transform->GetAttributes(&attrs)) && SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC,&a)) && a) {
             async=true; check(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK,TRUE),"Unlock asynchronous encoder"); check(transform.As(&events),"Get encoder event queue");
         }
+        HRESULT ids=transform->GetStreamIDs(1,&inputId,1,&outputId); if(FAILED(ids) && ids!=E_NOTIMPL) check(ids,"Get encoder stream IDs");
     }
     void begin() { check(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),"Begin encoder streaming"); check(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),"Start encoder stream"); }
     void poll() {
@@ -627,6 +653,7 @@ public:
         for(;;) { ComPtr<IMFMediaEvent> event; HRESULT hr=events->GetEvent(MF_EVENT_FLAG_NO_WAIT,&event); if(hr==MF_E_NO_EVENTS_AVAILABLE) break; check(hr,"Poll encoder event");
             MediaEventType type; event->GetType(&type); HRESULT status; event->GetStatus(&status); check(status,"Encoder event failed");
             if(type==METransformNeedInput) ++needInput; else if(type==METransformHaveOutput) ++haveOutput;
+            else if(type==METransformDrainComplete) drainComplete=true;
         }
         while(haveOutput>0) { --haveOutput; output(); }
     }
@@ -638,22 +665,48 @@ public:
         ComPtr<IMFSample> sample; ComPtr<IMFMediaBuffer> buffer;
         check(MFCreateSample(&sample),"Allocate media sample"); check(MFCreateMemoryBuffer((DWORD)count,&buffer),"Allocate media input");
         BYTE* dest=nullptr; check(buffer->Lock(&dest,nullptr,nullptr),"Lock media input"); memcpy(dest,data,count); buffer->Unlock(); buffer->SetCurrentLength((DWORD)count); sample->AddBuffer(buffer.Get()); sample->SetSampleTime(time); sample->SetSampleDuration(duration);
-        check(transform->ProcessInput(inputId,sample.Get(),0),"Send media to encoder");
+        input(sample.Get());
+    }
+    void input(IMFSample* sample) {
+        check(transform->ProcessInput(inputId,sample,0),"Send media to encoder");
         if(async) { --needInput; poll(); } else {
             for(int i=0;i<32 && output();++i) {}
         }
     }
     void drain() {
-        transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0); transform->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0);
-        if(async) { for(int i=0;i<100;++i) { poll(); Sleep(2); } }
+        drainComplete=false;
+        check(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0),"Finish encoder input");
+        check(transform->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0),"Drain media encoder");
+        if(async) {
+            auto deadline=GetTickCount64()+10000;
+            while(!drainComplete) {
+                poll(); if(drainComplete) break;
+                if(GetTickCount64()>=deadline) throw std::runtime_error("Windows encoder did not finish its pending frames within ten seconds");
+                Sleep(1);
+            }
+        }
         else { for(int i=0;i<128 && output();++i) {} }
     }
 };
 
 class WindowsVideo {
+    // The sample allocator returns a texture only after the encoder releases
+    // its sample. The fixed pool never overwrites an in-flight image and never
+    // grows with recording duration.
+    ComPtr<IMFDXGIDeviceManager> manager;
+    ComPtr<IMFVideoSampleAllocatorEx> allocator;
     Transform transform;
+    ComPtr<IMFSample> reserved;
+    ComPtr<ID3D11DeviceContext> context;
+    bool gpuInput=false;
+#ifdef PLASTUMREC_TEST_PATTERN
+    bool rejectGpuSetup=false;
+#endif
+    void reset() {
+        reserved.Reset(); transform=Transform(); allocator.Reset(); manager.Reset(); context.Reset(); gpuInput=false;
+    }
 public:
-    void init(Desktop& desktop,const Settings& cfg,Receiver callback) {
+    void init(Desktop& desktop,const Settings& cfg,Receiver callback,bool preferGpu=true) {
         MFT_REGISTER_TYPE_INFO in{MFMediaType_Video,MFVideoFormat_NV12},out{MFMediaType_Video,MFVideoFormat_HEVC};
         IMFActivate** list=nullptr; UINT32 count=0;
         UINT32 flags=MFT_ENUM_FLAG_SYNCMFT|MFT_ENUM_FLAG_ASYNCMFT|MFT_ENUM_FLAG_SORTANDFILTER;
@@ -666,8 +719,22 @@ public:
             std::wstring label=name?name:L""; CoTaskMemFree(name);
             if(cfg.encoder==2 && label.find(L"Intel")==std::wstring::npos) continue;
             if(cfg.encoder==3 && label.find(L"AMD")==std::wstring::npos) continue;
-            try {
+            // An encoder that rejects the device manager, texture allocation,
+            // or GPU media types is re-created with its original memory input.
+            for(unsigned attempt=0;attempt<(preferGpu?2u:1u) && !success;++attempt) try {
+                reset();
                 ComPtr<IMFTransform> encoder; check(list[i]->ActivateObject(IID_PPV_ARGS(&encoder)),"Open Windows H.265 encoder"); transform=Transform(); transform.attach(encoder,false,callback);
+                ComPtr<IMFAttributes> attributes; UINT32 aware=0;
+                gpuInput=preferGpu && attempt==0 && SUCCEEDED(encoder->GetAttributes(&attributes)) &&
+                    SUCCEEDED(attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware)) && aware;
+                if(gpuInput) {
+                    desktop.device->GetImmediateContext(&context);
+                    ComPtr<ID3D11Multithread> threading; check(context.As(&threading),"Protect Windows encoder GPU context");
+                    threading->SetMultithreadProtected(TRUE);
+                    UINT token=0; check(MFCreateDXGIDeviceManager(&token,&manager),"Create Windows encoder GPU manager");
+                    check(manager->ResetDevice(desktop.device.Get(),token),"Share capture GPU with Windows encoder");
+                    check(encoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager.Get())),"Set Windows encoder GPU manager");
+                }
                 ComPtr<IMFMediaType> output; MFCreateMediaType(&output); output->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video); output->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_HEVC);
                 MFSetAttributeSize(output.Get(),MF_MT_FRAME_SIZE,desktop.width,desktop.height); MFSetAttributeRatio(output.Get(),MF_MT_FRAME_RATE,cfg.fps,1); MFSetAttributeRatio(output.Get(),MF_MT_PIXEL_ASPECT_RATIO,1,1); output->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive);
                 double factor=cfg.quality==22?0.12:cfg.quality==30?0.045:0.075;
@@ -675,20 +742,58 @@ public:
                 check(encoder->SetOutputType(0,output.Get(),0),"Set Windows HEVC output");
                 ComPtr<IMFMediaType> input; MFCreateMediaType(&input); output->CopyAllItems(input.Get()); input->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_NV12); input->SetUINT32(MF_MT_DEFAULT_STRIDE,desktop.width); input->SetUINT32(MF_MT_SAMPLE_SIZE,desktop.width*desktop.height*3/2);
                 check(encoder->SetInputType(0,input.Get(),0),"Set Windows encoder NV12 input");
+                if(gpuInput) {
+#ifdef PLASTUMREC_TEST_PATTERN
+                    if(rejectGpuSetup) throw std::runtime_error("Simulated driver rejection of GPU input setup");
+#endif
+                    check(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&allocator)),"Create Windows encoder sample pool");
+                    check(allocator->SetDirectXManager(manager.Get()),"Set Windows encoder pool device");
+                    ComPtr<IMFAttributes> poolAttributes; check(MFCreateAttributes(&poolAttributes,2),"Create Windows encoder pool attributes");
+                    poolAttributes->SetUINT32(MF_SA_D3D11_USAGE,D3D11_USAGE_DEFAULT);
+                    UINT32 bindFlags=D3D11_BIND_RENDER_TARGET;
+                    ComPtr<IMFAttributes> inputAttributes;
+                    if(SUCCEEDED(encoder->GetInputStreamAttributes(0,&inputAttributes)))
+                        inputAttributes->GetUINT32(MF_SA_D3D11_BINDFLAGS,&bindFlags);
+                    poolAttributes->SetUINT32(MF_SA_D3D11_BINDFLAGS,bindFlags);
+                    check(allocator->InitializeSampleAllocatorEx(8,8,poolAttributes.Get(),input.Get()),"Allocate Windows encoder GPU input pool");
+                }
                 ComPtr<ICodecAPI> codec; if(SUCCEEDED(encoder.As(&codec))) {
                     VARIANT v; VariantInit(&v); v.vt=VT_UI4; v.ulVal=0; codec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount,&v); v.ulVal=cfg.fps*2; codec->SetValue(&CODECAPI_AVEncMPVGOPSize,&v);
                     v.vt=VT_BOOL; v.boolVal=VARIANT_TRUE; codec->SetValue(&CODECAPI_AVLowLatencyMode,&v);
                 }
                 transform.begin(); success=true;
-            } catch(const std::exception& e) { last=e.what(); }
+            } catch(const std::exception& e) { last=e.what(); reset(); list[i]->ShutdownObject(); }
         }
         for(UINT32 i=0;i<count;++i) list[i]->Release(); CoTaskMemFree(list);
         if(!success) throw std::runtime_error(last);
     }
-    bool ready() { return transform.ready(); }
+    bool ready() {
+        if(!transform.ready()) return false;
+        if(!gpuInput || reserved) return true;
+        HRESULT result=allocator->AllocateSample(&reserved);
+        if(result==MF_E_SAMPLEALLOCATOR_EMPTY) return false;
+        check(result,"Get Windows encoder GPU input sample"); return true;
+    }
     void poll() { transform.poll(); }
-    void encode(Desktop& desktop,int64_t time,int fps,bool key) { if(key) transform.forceKey(); auto data=desktop.readNV12(); transform.input(data.data(),data.size(),time,second/fps); }
+    void encode(Desktop& desktop,int64_t time,int fps,bool key) {
+        if(key) transform.forceKey();
+        if(!gpuInput) { auto data=desktop.readNV12(); transform.input(data.data(),data.size(),time,second/fps); return; }
+        if(!reserved) throw std::runtime_error("Windows encoder GPU input pool is full");
+        ComPtr<IMFMediaBuffer> buffer; check(reserved->GetBufferByIndex(0,&buffer),"Get Windows encoder GPU buffer");
+        ComPtr<IMFDXGIBuffer> surface; check(buffer.As(&surface),"Get Windows encoder DXGI buffer");
+        ComPtr<ID3D11Texture2D> texture; check(surface->GetResource(IID_PPV_ARGS(&texture)),"Get Windows encoder input texture");
+        UINT subresource=0; check(surface->GetSubresourceIndex(&subresource),"Get Windows encoder input surface index");
+        context->CopySubresourceRegion(texture.Get(),subresource,0,0,0,desktop.output.Get(),0,nullptr);
+        context->Flush();
+        check(reserved->SetSampleTime(time),"Set Windows encoder input timestamp");
+        check(reserved->SetSampleDuration(second/fps),"Set Windows encoder input duration");
+        transform.input(reserved.Get()); reserved.Reset();
+    }
     void drain() { transform.drain(); }
+#ifdef PLASTUMREC_TEST_PATTERN
+    bool testGpuInput() const { return gpuInput; }
+    void testRejectGpuSetup() { rejectGpuSetup=true; }
+#endif
 };
 
 // Timestamped WASAPI inputs share the video QPC clock. Silent loopback periods

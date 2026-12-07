@@ -27,7 +27,7 @@ class Capture {
         HWND target=nullptr;
         DWORD pid=0;
         uint64_t processStarted=0;
-        HANDLE process=nullptr,startup=nullptr,finishedEvent=nullptr,stopEvent=nullptr;
+        HANDLE process=nullptr,startup=nullptr,finishedEvent=nullptr,stopEvent=nullptr,consumedEvent=nullptr;
         UINT width=0,height=0;
         int fps=30;
         std::array<Slot,3> slots;
@@ -41,6 +41,7 @@ class Capture {
             if(startup) CloseHandle(startup);
             if(finishedEvent) CloseHandle(finishedEvent);
             if(stopEvent) CloseHandle(stopEvent);
+            if(consumedEvent) CloseHandle(consumedEvent);
         }
     };
     struct Registry { std::mutex mutex; std::vector<std::weak_ptr<State>> workers; };
@@ -88,6 +89,12 @@ class Capture {
                         if(WaitForSingleObject(value->stopEvent,50)==WAIT_OBJECT_0) break;
                         QueryPerformanceCounter(&clock); next=clock.QuadPart; continue;
                     }
+                    // Keep at most one completed image ahead of the recorder.
+                    // Encoder backpressure must not keep asking the game to
+                    // repaint images that will only be overwritten unread.
+                    bool unread=false;
+                    for(auto& slot:value->slots) if(slot.state.load()==ready) { unread=true; break; }
+                    if(unread) { WaitForSingleObject(value->consumedEvent,50); continue; }
                     QueryPerformanceCounter(&clock);
                     if(clock.QuadPart<next) {
                         DWORD delay=DWORD(std::clamp<int64_t>((next-clock.QuadPart)*1000/frequency.QuadPart,1,50));
@@ -99,22 +106,21 @@ class Capture {
                         unsigned expected=free;
                         if(slot.state.compare_exchange_strong(expected,writing)) { selected=&slot; break; }
                     }
-                    if(!selected) {
-                        Slot* oldest=nullptr; uint64_t age=UINT64_MAX;
-                        for(auto& slot:value->slots) if(slot.state.load()==ready) {
-                            auto frame=slot.sequence.load(); if(frame<age) { age=frame; oldest=&slot; }
-                        }
-                        if(oldest) { unsigned expected=ready; if(oldest->state.compare_exchange_strong(expected,writing)) selected=oldest; }
-                    }
                     if(!selected) { if(WaitForSingleObject(value->stopEvent,1)==WAIT_OBJECT_0) break; continue; }
                     HGDIOBJ previous=SelectObject(dc,selected->bitmap);
                     if(!previous || previous==HGDI_ERROR) { selected->state=free; fail(value,workerFailed,GetLastError()); break; }
                     if(!original) original=previous;
                     value->inCallSince=GetTickCount64(); SetLastError(ERROR_SUCCESS);
+                    LARGE_INTEGER callStarted{}; QueryPerformanceCounter(&callStarted);
                     BOOL success=PrintWindow(value->target,dc,PW_CLIENTONLY|PW_RENDERFULLCONTENT);
                     DWORD error=success?ERROR_SUCCESS:GetLastError(); GdiFlush();
                     QueryPerformanceCounter(&clock); value->inCallSince=0;
-                    next=std::max(next+interval,clock.QuadPart);
+                    // A costly synchronous copy must leave the game time to
+                    // render. Never run back-to-back or catch up missed slots:
+                    // cap this compatibility path's capture duty to 50%.
+                    // Fast copies still meet the selected frame-rate ceiling.
+                    const auto recovery=std::max<int64_t>(frequency.QuadPart/1000,clock.QuadPart-callStarted.QuadPart);
+                    next=std::max(next+interval,clock.QuadPart+recovery);
                     SelectObject(dc,original);
                     if(value->stop.load()) { selected->state=free; break; }
                     source=sourceStatus(*value);
@@ -158,7 +164,8 @@ public:
         value->startup=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         value->finishedEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         value->stopEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        if(!value->startup || !value->finishedEvent || !value->stopEvent) throw std::runtime_error("Cannot create window capture synchronization.");
+        value->consumedEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!value->startup || !value->finishedEvent || !value->stopEvent || !value->consumedEvent) throw std::runtime_error("Cannot create window capture synchronization.");
         {
             auto& entries=registry(); std::lock_guard<std::mutex> lock(entries.mutex);
             entries.workers.erase(std::remove_if(entries.workers.begin(),entries.workers.end(),[](const std::weak_ptr<State>& item) {
@@ -195,7 +202,7 @@ public:
     ~Capture() { stop(); }
     void stop() noexcept {
         auto value=std::move(state); if(!value) return;
-        value->stop=true; SetEvent(value->stopEvent);
+        value->stop=true; SetEvent(value->stopEvent); SetEvent(value->consumedEvent);
         WaitForSingleObject(value->finishedEvent,250);
         // The worker retains value if PrintWindow is still blocked. Its DIBs,
         // process handle and events cannot be freed while it is using them.
@@ -226,8 +233,10 @@ public:
             }
             if(!selected) return false;
             unsigned expected=ready; if(!selected->state.compare_exchange_strong(expected,reading)) continue;
-            struct Release { Slot* slot; ~Release() { slot->state.store(free); } } release{selected};
+            struct Release { Slot* slot; HANDLE consumed; ~Release() { slot->state.store(free); SetEvent(consumed); } } release{selected,state->consumedEvent};
             auto sequence=selected->sequence.load(); if(sequence<=consumed) continue;
+            LARGE_INTEGER now{},frequency{}; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&frequency);
+            if(now.QuadPart-selected->timestamp.load()>frequency.QuadPart/4) { consumed=sequence; return false; }
             // UpdateSubresource snapshots this CPU input before returning, so
             // the worker may reuse the DIB after the slot is released.
             context->UpdateSubresource(destination,0,nullptr,selected->pixels,state->width*4,0);
