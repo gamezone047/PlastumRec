@@ -48,9 +48,9 @@ Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio 
 
 High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved submission rate, target, and new capture-frame delivery rate (for example, `60.0/60 FPS; 59.8 fresh`), refreshed about every five seconds. A large difference indicates that encoded frames are repeating the last available capture image. Fresh counts newly delivered capture frames, not a pixel-change analysis or the game's FPS; static scenes and the desktop compositor can also affect it. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
 
-Windows Graphics Capture is the preferred monitor capture path on Windows 10 1903 or later. A fixed three-frame pool is drained to the newest available image, and buffers are released promptly. Windows may show its standard capture border while recording. Desktop Duplication is used only if the newer API cannot start; both backends are never active together. If no new image is available, the newer path reuses its converted image rather than spending GPU work scaling it again. Capture uses deadline-based high-resolution waits and Windows multimedia scheduling. On supported NVIDIA drivers, a fixed eight-frame GPU queue lets capture continue while earlier frames encode; completed output is collected in order, and Stop drains the queue. Drivers without asynchronous support retain synchronous encoding. Windows Graphics Capture includes the cursor. The compatibility path composites transparent and inverted cursors on the GPU without a desktop readback. Shaders are embedded in the EXE. These changes avoid per-frame CPU waits and keep queue memory independent of session length. Submitted frames can briefly lag in the encoder under load, so a replay includes the latest completed frames.
+Capture uses DXGI Desktop Duplication for the primary monitor. The app does not create a Windows Graphics Capture session, so it no longer triggers the yellow monitor-edge indicator. The small red rec indicator remains visible during capture. Capture uses deadline-based high-resolution waits and Windows multimedia scheduling. On supported NVIDIA drivers, a fixed eight-frame GPU queue lets capture continue while earlier frames encode; completed output is collected in order, and Stop drains the queue. Drivers without asynchronous support retain synchronous encoding. Transparent and inverted cursors are composited on the GPU without a desktop readback. Shaders are embedded in the EXE. These changes avoid per-frame CPU waits and keep queue memory independent of session length. Submitted frames can briefly lag in the encoder under load, so a replay includes the latest completed frames.
 
-If the game stays smooth but the capture rate drops, leave GPU headroom by limiting the game's frame rate or reducing its graphics load. A fully occupied GPU can still delay desktop capture and encoding; selecting 60 FPS cannot guarantee 60 captured frames per second. A visible moving-counter test reproduced severe freezes at 99% GPU use even when the file reported a much higher FPS. Capping the running game at 30 FPS reduced GPU use to 21%; capture then delivered smooth counter changes and 60 encoded FPS. A 30 FPS game still contributes only 30 game images per second. The required game cap depends on available GPU headroom; 30 FPS is not an application requirement. The newer capture path improves delivery but does not guarantee smooth recording on a saturated GPU.
+If the game stays smooth but the capture rate drops, leave GPU headroom by limiting the game's frame rate or reducing its graphics load. A fully occupied GPU can still delay desktop capture and encoding; selecting 60 FPS cannot guarantee 60 captured frames per second. A visible moving-counter test reproduced severe freezes at 99% GPU use even when the file reported a much higher FPS. Capping the running game at 30 FPS reduced GPU use to 21%; capture then delivered smooth counter changes and 60 encoded FPS. A 30 FPS game still contributes only 30 game images per second. The required game cap depends on available GPU headroom; 30 FPS is not an application requirement. Capture still needs GPU headroom for consistent frame delivery.
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
@@ -59,7 +59,7 @@ Saved replay begins on a keyframe within the requested interval. It never exceed
 ## Limitations
 
 - Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
-- Capture follows the Windows primary monitor and selects its owning DXGI adapter. Secondary displays cannot be selected. Multi-adapter selection is implemented but has only been tested on the available hardware. Rotated displays require the newer Windows capture path and have not been tested on rotated hardware.
+- Capture follows the Windows primary monitor and selects its owning DXGI adapter. Secondary displays cannot be selected. Multi-adapter selection is implemented but has only been tested on the available hardware. Rotated displays are currently unsupported.
 - HDR tone mapping, webcam video, region capture, and automatic Windows startup are not implemented.
 - Locked desktops, protected content, display changes, and disconnected devices can interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
 - MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
@@ -114,7 +114,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.8.0. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.8.1. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -168,7 +168,7 @@ Example content checks (development-only FFmpeg and Python 3; no dependencies ad
 
 ```powershell
 .\build\DesktopMotion.exe G:\Codex\Temp\motion.mp4
-py -3 .\tests\verify_motion.py G:\Codex\Temp\motion.mp4 --ffmpeg G:\Codex\Temp\plastumrec-test-tools\ffmpeg.exe
+py -3 .\tests\verify_motion.py G:\Codex\Temp\motion.mp4 --min-changes 150 --ffmpeg G:\Codex\Temp\plastumrec-test-tools\ffmpeg.exe
 .\build\MotionTest.exe G:\Codex\Temp\alternating.mp4
 py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating --ffmpeg G:\Codex\Temp\plastumrec-test-tools\ffmpeg.exe
 ```
@@ -192,3 +192,12 @@ py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating 
 - Removed the separate Stop shortcut field and registration; only Start/Stop and Save replay remain. Existing custom shortcuts retain their original settings keys.
 - The selected mode persists immediately. An isolated engine restart verifies restored Replay mode stays idle, then starts and stops RAM capture correctly.
 - Retired controls and settings are covered by regression tests. Mode switching, capture toggles, remaining hotkeys, live settings, and startup-only updates remain covered.
+
+
+### v1.8.1 checks
+
+- Removed the Windows Graphics Capture session entirely to eliminate its yellow monitor outline on Windows 10. Primary-monitor capture now uses DXGI Desktop Duplication.
+- Recording/replay controls, remembered idle mode, live settings, audio, and the red rec indicator remain in place. The border-producing session cannot be silently re-enabled by fallback.
+- Frame delivery under heavy GPU load can differ between capture methods. Rotated monitors remain unsupported with this path.
+- UI/hotkey/remembered-mode, audio/replay lifecycle, cursor rendering, and full MP4 decoding passed. All 120 synthetic alternating pictures decoded correctly.
+- The motion stress test failed at 98% GPU load: only 23 distinct fixture images in 153 encoded frames over six seconds. This is a confirmed performance trade-off, accepted for removing the border; a game FPS cap may be necessary. It is not claimed as a stutter fix.

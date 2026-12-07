@@ -27,7 +27,6 @@
 #include <cstring>
 #include <cmath>
 #include "../third_party/nvEncodeAPI.h"
-#include "graphics_capture.hpp"
 #pragma warning(push)
 #pragma warning(disable:4244 4267 4100 4101 4310 4018 4706 4996 4456 4457 4458 4505)
 #pragma push_macro("ERROR")
@@ -146,9 +145,8 @@ public:
 
 #include "gpu_cursor.hpp"
 
-// Windows Graphics Capture with a Desktop Duplication compatibility fallback.
+// Primary-display capture through DXGI, without a Windows capture-border session.
 class Desktop {
-    GraphicsCapture graphics;
     ComPtr<IDXGIOutputDuplication> duplication;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> raw, cursor;
@@ -191,19 +189,14 @@ public:
         }
         if(!out) throw std::runtime_error("The primary display is unavailable.");
         check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create primary-display capture device");
-        ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi),"Access DXGI device"); desktop=od.DesktopCoordinates;
+        desktop=od.DesktopCoordinates;
         UINT sourceW=desktop.right-desktop.left,sourceH=desktop.bottom-desktop.top;
-#ifndef PLASTUMREC_TEST_LEGACY
-        graphics.start(dxgi.Get(),od.Monitor);
-#endif
-        if(!graphics.active()) {
-            ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
-            check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
-            DXGI_OUTDUPL_DESC description; duplication->GetDesc(&description);
-            if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
-                throw std::runtime_error("Rotated displays require Windows Graphics Capture support.");
-            sourceW=description.ModeDesc.Width; sourceH=description.ModeDesc.Height;
-        }
+        ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
+        check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
+        DXGI_OUTDUPL_DESC description; duplication->GetDesc(&description);
+        if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
+            throw std::runtime_error("Rotated displays are not supported by this capture method.");
+        sourceW=description.ModeDesc.Width; sourceH=description.ModeDesc.Height;
         sourceWidth=sourceW; sourceHeight=sourceH;
         width=cfg.resolution?(UINT)outputWidths[cfg.resolution]:sourceW&~1u; height=cfg.resolution?(UINT)outputHeights[cfg.resolution]:sourceH&~1u;
         D3D11_TEXTURE2D_DESC td{}; td.Width=sourceW; td.Height=sourceH; td.MipLevels=1; td.ArraySize=1; td.Format=DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count=1; td.Usage=D3D11_USAGE_DEFAULT; td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
@@ -234,7 +227,7 @@ public:
         cs.Nominal_Range=D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
     }
-    ~Desktop() { graphics.close(); if(ownsFrame) duplication->ReleaseFrame(); }
+    ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
     bool fresh() const { return freshFrame; }
 #ifdef PLASTUMREC_TEST_PATTERN
     uint64_t testFreshFrames() const { return freshFrames; }
@@ -259,21 +252,14 @@ public:
         // Keep ownership between captures: releasing early makes DXGI copy every
         // intervening desktop update, even though we only need the latest one.
         if(ownsFrame) { ownsFrame=false; check(duplication->ReleaseFrame(),"Release desktop frame"); }
-        if(duplication) {
-            DXGI_OUTDUPL_FRAME_INFO info{}; ComPtr<IDXGIResource> acquired;
-            HRESULT hr=duplication->AcquireNextFrame(0,&info,&acquired);
-            if(SUCCEEDED(hr)) {
-                ownsFrame=true;
-                freshFrame=info.LastPresentTime.QuadPart!=0;
-                ComPtr<ID3D11Texture2D> texture; check(acquired.As(&texture),"Read desktop texture");
-                context->CopyResource(raw.Get(),texture.Get()); haveFrame=true;
-            } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
-        } else {
-            freshFrame=graphics.copyLatest(context.Get(),raw.Get());
-            // Reuse the converted image instead of scaling a stale desktop again.
-            if(!freshFrame) return haveFrame;
-            haveFrame=true;
-        }
+        DXGI_OUTDUPL_FRAME_INFO info{}; ComPtr<IDXGIResource> acquired;
+        HRESULT hr=duplication->AcquireNextFrame(0,&info,&acquired);
+        if(SUCCEEDED(hr)) {
+            ownsFrame=true;
+            freshFrame=info.LastPresentTime.QuadPart!=0;
+            ComPtr<ID3D11Texture2D> texture; check(acquired.As(&texture),"Read desktop texture");
+            context->CopyResource(raw.Get(),texture.Get()); haveFrame=true;
+        } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
 #ifdef PLASTUMREC_TEST_PATTERN
         } else freshFrame=true;
 #endif

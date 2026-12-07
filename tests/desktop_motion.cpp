@@ -3,6 +3,8 @@
 #include <thread>
 #include <atomic>
 #include <iostream>
+#include <dwmapi.h>
+#pragma comment(lib,"dwmapi.lib")
 
 std::atomic<HWND> fixture{nullptr};
 std::atomic<unsigned> paints{0};
@@ -44,8 +46,9 @@ int wmain(int argc,wchar_t** argv) {
         producer=std::thread([bounds] {
             WNDCLASSW cls{}; cls.hInstance=GetModuleHandleW(nullptr); cls.lpfnWndProc=patternWindow; cls.lpszClassName=L"PlastumRecMotionFixture"; RegisterClassW(&cls);
             HWND h=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,cls.lpszClassName,L"PlastumRec motion test",WS_POPUP,bounds.left+20,bounds.top+20,320,160,nullptr,nullptr,cls.hInstance,nullptr);
-            fixture=h; fixtureReady=true; if(!h) return;
-            ShowWindow(h,SW_SHOWNOACTIVATE); SetTimer(h,1,16,nullptr);
+            fixture=h; if(!h) { fixtureReady=true; return; }
+            ShowWindow(h,SW_SHOWNOACTIVATE); UpdateWindow(h); DwmFlush();
+            fixtureReady=true; SetTimer(h,1,16,nullptr);
             MSG msg; while(GetMessageW(&msg,nullptr,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         });
         int64_t readyDeadline=native::clockTime()+5*native::second;
