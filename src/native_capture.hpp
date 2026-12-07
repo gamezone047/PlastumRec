@@ -2,6 +2,7 @@
 #include "settings.hpp"
 #include "game_capture.hpp"
 #include "window_copy.hpp"
+#include "borderless_capture.hpp"
 #include <mutex>
 #include <wrl/client.h>
 #include <d3d11.h>
@@ -153,6 +154,7 @@ public:
 class Desktop {
     std::unique_ptr<gamecapture::Capture> game;
     std::unique_ptr<windowcopy::Capture> windowCopy;
+    std::unique_ptr<borderlesscapture::Capture> windowCapture;
     HWND sourceWindow=nullptr;
     struct CompatibilityTarget { HWND window; DWORD pid; uint64_t started; };
     static bool compatibilityTarget(HWND window,DWORD pid,uint64_t started,bool remember=false) {
@@ -214,12 +216,18 @@ public:
             if(!cfg.forceWindowCopy && !compatibilityTarget(sourceWindow,sourcePid,sourceStarted)) {
                 try { game=std::make_unique<gamecapture::Capture>(sourceWindow,cfg.fps,sourcePid,sourceStarted); }
                 catch(const std::runtime_error&) {
-                    // This fallback still captures only the exact selected client.
-                    // It does not create a Windows Graphics Capture session.
+                    // Fallbacks remain bound to the exact selected process and window.
                 }
             }
             if(!game) {
-                windowCopy=std::make_unique<windowcopy::Capture>(sourceWindow,sourcePid,sourceStarted,cfg.fps);
+                if(!cfg.forceWindowCopy && borderlesscapture::Capture::available())
+                    windowCapture=std::make_unique<borderlesscapture::Capture>(sourceWindow,sourcePid,sourceStarted);
+                if(!windowCapture) {
+                    // This repaint-based fallback can visibly flicker Dota 2.
+                    if(!gamecapture::allowsWindowCopy(sourcePath))
+                        throw std::runtime_error("Dota 2 capture could not start. Try DirectX 11 and restart the game. The flicker-prone window-copy fallback is disabled.");
+                    windowCopy=std::make_unique<windowcopy::Capture>(sourceWindow,sourcePid,sourceStarted,cfg.fps);
+                }
                 compatibilityTarget(sourceWindow,sourcePid,sourceStarted,true);
             }
         }
@@ -233,6 +241,10 @@ public:
             }
             if(!adapter) throw std::runtime_error("The game's graphics adapter is unavailable.");
             sourceW=game->width(); sourceH=game->height(); sourceFormat=DXGI_FORMAT(game->format());
+            POINT origin{}; ClientToScreen(sourceWindow,&origin);
+            desktop={origin.x,origin.y,origin.x+LONG(sourceW),origin.y+LONG(sourceH)};
+        } else if(windowCapture) {
+            sourceW=windowCapture->width(); sourceH=windowCapture->height();
             POINT origin{}; ClientToScreen(sourceWindow,&origin);
             desktop={origin.x,origin.y,origin.x+LONG(sourceW),origin.y+LONG(sourceH)};
         } else {
@@ -255,8 +267,9 @@ public:
                 desktop={origin.x,origin.y,origin.x+LONG(sourceW),origin.y+LONG(sourceH)};
             }
         }
-        check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create capture device");
-        if(!game && !windowCopy) {
+        if(windowCapture) { device=windowCapture->device(); device->GetImmediateContext(&context); }
+        else check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create capture device");
+        if(!game && !windowCopy && !windowCapture) {
             ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
             check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
             DXGI_OUTDUPL_DESC description{}; duplication->GetDesc(&description);
@@ -297,7 +310,7 @@ public:
     }
     ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
     bool fresh() const { return freshFrame; }
-    void heartbeat() { if(game) game->heartbeat(); else if(windowCopy) windowCopy->heartbeat(); }
+    void heartbeat() { if(game) game->heartbeat(); else if(windowCopy) windowCopy->heartbeat(); else if(windowCapture) windowCapture->heartbeat(); }
     std::wstring sourceName() const { if(!sourceWindow) return L""; wchar_t title[128]{}; GetWindowTextW(sourceWindow,title,128); return title; }
     void setBrightness(int percent) {
         percent=std::clamp(percent,25,200);
@@ -321,6 +334,7 @@ public:
     }
 #ifdef PLASTUMREC_TEST_PATTERN
     bool testWindowCopy() const { return bool(windowCopy); }
+    bool testBorderlessCapture() const { return bool(windowCapture); }
     uint64_t testFreshFrames() const { return freshFrames; }
     RECT testBounds() const { return desktop; }
     void testFrame(unsigned index) {
@@ -342,8 +356,8 @@ public:
 #ifdef PLASTUMREC_TEST_PATTERN
         if(!synthetic) {
 #endif
-        if(game || windowCopy) {
-            freshFrame=game?game->copy(device.Get(),context.Get(),raw.Get()):windowCopy->copy(context.Get(),raw.Get());
+        if(game || windowCopy || windowCapture) {
+            freshFrame=game?game->copy(device.Get(),context.Get(),raw.Get()):windowCopy?windowCopy->copy(context.Get(),raw.Get()):windowCapture->copy(context.Get(),raw.Get());
             if(freshFrame) haveFrame=true;
             POINT origin{}; ClientToScreen(sourceWindow,&origin);
             desktop={origin.x,origin.y,origin.x+LONG(sourceWidth),origin.y+LONG(sourceHeight)};
@@ -799,6 +813,7 @@ public:
 #ifdef PLASTUMREC_TEST_PATTERN
     uint64_t testFreshFrames() const { return desktop->testFreshFrames(); }
     bool testWindowCopy() const { return desktop->testWindowCopy(); }
+    bool testBorderlessCapture() const { return desktop->testBorderlessCapture(); }
 #endif
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
     void setBrightness(int percent) { desktop->setBrightness(percent); cfg.brightness=std::clamp(percent,25,200); }

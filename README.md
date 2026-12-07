@@ -56,7 +56,9 @@ High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and
 
 Direct game capture copies frames from the selected application's DirectX presentation path into a fixed set of shared GPU textures. The recorder scales and encodes those frames separately. When all capture textures are busy, the helper skips a frame rather than waiting for the recorder. This path does not create a Windows Graphics Capture session and does not request the yellow monitor-edge indicator. It also excludes other desktop windows from the video. The small red rec indicator remains visible during capture.
 
-The capture helper supports 64-bit DirectX 11 and DirectX 12 SDR applications using 8-bit RGBA/BGRA swap chains. DirectX 12 frames are transferred through Windows' D3D11-on-12 interoperability API. If the helper cannot start, the app automatically tries Windows' `PrintWindow` client-image copy for the exact same selected window and process. This compatibility path also avoids the yellow border and never switches to desktop capture. A successful compatibility choice is remembered for that running window during the recorder session, so Stop/Start does not repeat the failed helper startup.
+The capture helper supports 64-bit DirectX 11 and DirectX 12 SDR applications using 8-bit RGBA/BGRA swap chains. DirectX 12 frames are transferred through Windows' D3D11-on-12 interoperability API. If the helper cannot start, the app first checks for Windows' modern border-free window-capture capability. On supported systems it requires explicit access from Windows and verifies that the session's border requirement is off before starting. Permission denial or a failed border check stops capture. No yellow-border session is used as a fallback. The selected process and window identity stay fixed, and only its client image is copied.
+
+When those border-control APIs are absent (including the tested Windows 10 system), the previous `PrintWindow` compatibility path remains available, except for Dota 2. That legacy method can cause some applications to visibly flicker, so it is never used for `dota2.exe`. Dota 2 uses direct capture or permitted border-free Windows capture; if neither starts, the app reports a compatibility error. Selecting DirectX 11 and restarting Dota 2 may enable direct capture, but it does not guarantee success. A successful compatibility choice is remembered for that running window during the recorder session, so Stop/Start does not repeat the failed helper startup. None of these methods falls back to capturing the desktop.
 
 Window copying runs on a separate worker with three reusable image buffers. A slow or unresponsive application cannot indefinitely block the recorder's Stop command. Capture stops if image delivery hangs, preserving any completed replay. A minimized game may pause image delivery. Compatibility depends on the application's rendering behavior; some games return black or stale images or do not support window copying. It uses CPU image transfer before GPU scaling/encoding, so its maximum fresh-image rate may be below the selected output FPS. The native 1440p WoW probe delivered about 48 different images per second on the tested system; this is not a guarantee of 60 FPS or support for every game.
 
@@ -64,7 +66,7 @@ The fixed encoder queue keeps memory independent of session length, and Stop dra
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
-Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time. **Save replay is available only in replay mode with footage buffered**, including after Stop. After a successful save, previously saved video/audio is removed from the eligible buffer. A forced keyframe starts the next segment while capture continues. Saving a paused buffer twice is prevented; failed exports do not advance the save boundary. A centered, non-interactive notification displays **Replay saved** and the saved video duration for 3.5 seconds after successful export. It does not appear on failure and is excluded from capture on supported Windows versions.
+Saved replay begins on a keyframe within the requested interval. It never exceeds the chosen duration and can be up to approximately two seconds shorter because it is copied without re-encoding. During warm-up it contains only available footage. Export copies encoded packets without another encode. Recording starts at the next forced keyframe. Save can run concurrently with capture; only one replay export runs at a time. **Save replay is available only in replay mode with footage buffered**, including after Stop. After a successful save, previously saved video/audio is removed from the eligible buffer. A forced keyframe starts the next segment while capture continues. Saving a paused buffer twice is prevented; failed exports do not advance the save boundary. A compact, non-interactive **Replay saved · 00:30.0** notification appears immediately to the right of the red **rec** indicator at the top-left for 3.5 seconds. Saving after Stop keeps the same notification position without making **rec** reappear. The notification does not appear on failure and is excluded from capture on supported Windows versions.
 
 ## Limitations
 
@@ -109,6 +111,8 @@ Earlier standalone tests checked that the selected output folder remained empty 
 A small red **rec** indicator appears at the top-left of the primary display only while capture is running (manual recording or replay capture). It is hidden on startup, while replay is merely armed, and after Stop. The FPS counter has been removed. The indicator is click-through, does not take focus, remains visible when the recorder is minimized, and is excluded from recording on supported Windows versions.
 
 This is a desktop overlay. It stays above normal, windowed 3D, and borderless-fullscreen windows, but cannot reliably cover exclusive-fullscreen games, protected surfaces, other topmost overlays, or the secure desktop.
+
+The unchanged recording indicator is not repeatedly raised or repainted on the one-second status timer. It updates when recording starts/stops or display geometry changes, avoiding unnecessary fullscreen composition changes.
 
 ## Automatic updates and publishing
 
@@ -269,4 +273,19 @@ Silent development checks keep fixtures entirely outside the virtual desktop and
 .\scripts\build-game-tests.ps1 -ReuseHelper
 .\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet -Renderer dx12 -SourceEnd brightness
 .\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet -Renderer dx12 -SourceEnd brightness-manual
+```
+
+### v2.0.4 changes and checks
+
+- Moved the saved-replay notification beside **rec**, with a compact one-line duration. A private inactive-desktop test verified its placement, click-through/no-activation behavior, stopped-replay position and 3.5-second hiding.
+- Removed repeated z-order/show/repaint operations for an unchanged recording indicator. One hundred repeated active/idle ticks produced no position or paint invalidation in the regression check.
+- Added strictly gated modern Windows capture after direct capture fails. Missing border-control APIs are detected before requesting access or creating a session; a denied permission, failed runtime capability or non-disabled border prevents capture. The existing WoW-compatible path remains available on older Windows.
+- Disabled the repaint-based fallback for Dota 2 in response to a reported screen-flicker problem. The exact cause on the reporting PC is unconfirmed; this is a compatibility safeguard, not a claim that every possible flicker cause is fixed.
+- The Windows 10 capability test verified zero permission requests, session creations and session starts. The Windows 11 successful-capture branch and Dota 2 gameplay could not be exercised on this test system. Support for every game, rendering API or protection system is not guaranteed.
+- Silent six-second recording regressions decoded all 360 frames for direct DX11, forced window-copy and automatic compatibility capture. Their longest repeated-image runs were two, three and two frames respectively; a cached compatibility restart took 172 ms. An owned test fixture with the Dota 2 executable name was rejected before legacy capture, without producing a recording.
+
+```powershell
+.\scripts\build-hud-test.ps1
+.\scripts\test-hud.ps1
+.\scripts\test-compatibility-gate.ps1
 ```

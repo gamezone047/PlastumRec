@@ -493,6 +493,7 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         }
         if(msg==WM_TIMER && wp==2) { KillTimer(h,2); settingsPending=false; autoApplySettings(); return 0; }
         if(msg==WM_TIMER && wp==1) { fpsOverlay::tick(captureActive); pollUpdates(); return 0; }
+        if(msg==WM_DISPLAYCHANGE) { fpsOverlay::position(); saveToast::position(); return 0; }
         if(msg==WM_CLOSE) { if(!shuttingDown) { if(settingsPending) { try { applySettings(false); } catch(...) {} } KillTimer(h,2); shuttingDown=true; EnableWindow(h,FALSE); setText(STATUS,L"Finishing recordings before closing..."); engine->send(-1); } return 0; }
         if(msg==WM_EXITREADY) { if(wp) MessageBoxW(h,L"The requested MP4 could not be finalized. It may be incomplete. No temporary or recovery files were created.",L"Recording needs recovery",MB_OK|MB_ICONWARNING); DestroyWindow(h); return 0; }
         if(msg==WM_DESTROY) { for(int i=1;i<=3;++i) UnregisterHotKey(h,i); PostQuitMessage(0); return 0; }

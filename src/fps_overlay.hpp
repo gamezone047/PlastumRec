@@ -22,11 +22,28 @@ inline LRESULT CALLBACK procedure(HWND h,UINT message,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(h,message,wp,lp);
 }
+inline RECT bounds() {
+    MONITORINFO info{sizeof(info)}; info.rcMonitor={0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
+    GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&info);
+    int width=72;
+    if(font) {
+        HDC dc=GetDC(nullptr);
+        if(dc) {
+            auto old=SelectObject(dc,font); SIZE text{};
+            if(GetTextExtentPoint32W(dc,L"rec",3,&text)) width=text.cx+8;
+            SelectObject(dc,old); ReleaseDC(nullptr,dc);
+        }
+    }
+    return {info.rcMonitor.left+8,info.rcMonitor.top+8,info.rcMonitor.left+8+width,info.rcMonitor.top+52};
+}
 inline void position() {
-    MONITORINFO info{sizeof(info)}; GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&info);
-    if(window) SetWindowPos(window,HWND_TOPMOST,info.rcMonitor.left+8,info.rcMonitor.top+8,112,44,SWP_NOACTIVATE);
+    auto r=bounds();
+    RECT current{};
+    if(window && (!GetWindowRect(window,&current) || !EqualRect(&r,&current)))
+        SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
 }
 inline void create(HINSTANCE instance) {
+    recording=false;
     WNDCLASSW cls{}; cls.hInstance=instance; cls.lpfnWndProc=procedure; cls.lpszClassName=L"PlastumRecRecordingIndicator";
     RegisterClassW(&cls);
     font=CreateFontW(-34,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,NONANTIALIASED_QUALITY,0,L"Consolas");
@@ -36,11 +53,15 @@ inline void create(HINSTANCE instance) {
     position(); ShowWindow(window,SW_HIDE);
 }
 inline void tick(bool active) {
+    if(recording==active) return;
     recording=active;
     if(!window) return;
     if(!active) { ShowWindow(window,SW_HIDE); return; }
-    SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    position();
+    // The topmost style persists. Re-raising/repainting this unchanged HUD
+    // every second needlessly disturbs fullscreen composition.
+    ShowWindow(window,SW_SHOWNOACTIVATE);
     InvalidateRect(window,nullptr,FALSE);
 }
-inline void destroy() { if(window) DestroyWindow(window); if(font) DeleteObject(font); window=nullptr; font=nullptr; }
+inline void destroy() { if(window) DestroyWindow(window); if(font) DeleteObject(font); window=nullptr; font=nullptr; recording=false; }
 }

@@ -62,6 +62,10 @@ inline bool sameExecutablePath(const std::wstring& left,const std::wstring& righ
     return !left.empty() && !right.empty() &&
         CompareStringOrdinal(left.c_str(),-1,right.c_str(),-1,TRUE)==CSTR_EQUAL;
 }
+inline bool allowsWindowCopy(const std::wstring& executablePath) {
+    auto name=std::filesystem::path(executablePath).filename().wstring();
+    return CompareStringOrdinal(name.c_str(),-1,L"dota2.exe",-1,TRUE)!=CSTR_EQUAL;
+}
 namespace detail {
 using Microsoft::WRL::ComPtr;
 struct Handle {

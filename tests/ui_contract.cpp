@@ -210,8 +210,8 @@ int wmain(int argc,wchar_t** argv) {
         require(!IsWindowEnabled(GetDlgItem(h,SAVE)),"Save enabled with empty buffer");
         require(textOf(RECORD)==L"●  Start","Replay idle action should say Start");
         LOGBRUSH brush{}; GetObjectW(darkBackground,sizeof(brush),&brush); require(brush.lbColor==RGB(30,31,34),"Wrong dark background");
-        require(saveToast::textFor(5.2333)==L"Replay saved\nDuration: 00:05.2","Wrong popup duration");
-        require(saveToast::textFor(59.96)==L"Replay saved\nDuration: 01:00.0","Duration rounding failed");
+        require(saveToast::textFor(5.2333)==L"Replay saved · 00:05.2","Wrong popup duration");
+        require(saveToast::textFor(59.96)==L"Replay saved · 01:00.0","Duration rounding failed");
         // Change visible controls without Apply while stale saved settings disagree.
         settings.fps=30; settings.microphone=true;
         SetDlgItemTextW(h,FOLDER,L"G:\\Codex\\Temp\\ui-contract-output");

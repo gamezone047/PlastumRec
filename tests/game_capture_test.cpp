@@ -5,6 +5,36 @@
 
 namespace {
 struct Target { DWORD pid=0; HWND window=nullptr; };
+void require(bool condition,const char* message) { if(!condition) throw std::runtime_error(message); }
+int compatibilityGate() {
+    try {
+        borderlesscapture::detail::testCounters={};
+        require(!gamecapture::allowsWindowCopy(L"G:\\Games\\Dota 2\\game\\bin\\win64\\dota2.exe"),"Dota 2 legacy capture policy did not match its executable");
+        require(!gamecapture::allowsWindowCopy(L"G:/Games/DOTA 2/DoTa2.ExE"),"Dota 2 legacy capture policy is not case insensitive");
+        require(gamecapture::allowsWindowCopy(L"G:\\Games\\World of Warcraft\\Wow.exe"),"Legacy capture policy incorrectly blocks WoW");
+        require(gamecapture::allowsWindowCopy(L"G:\\Games\\dota2.exe\\GameFixture.exe"),"Legacy capture policy matched a directory instead of the executable");
+        const bool available=borderlesscapture::Capture::available();
+        printf("Border-free Windows capability: %s\n",available?"available":"unavailable");
+        if(!available) {
+            // Deliberately invalid identity: an unsupported OS must reject at
+            // its capability gate, before target validation or any capture.
+            // Repeat across apartment teardown to catch stale WinRT factories.
+            for(unsigned attempt=0;attempt<3;++attempt) {
+                require(!borderlesscapture::Capture::available(),"Capability changed across apartment teardown");
+                bool rejected=false;
+                try { borderlesscapture::Capture impossible(nullptr,GetCurrentProcessId(),1); }
+                catch(const borderlesscapture::Unavailable&) { rejected=true; }
+                require(rejected,"Unsupported Windows did not fail at the capability gate");
+            }
+            printf("Unsupported Windows constructor rejected before target validation\n");
+        } else printf("SKIP: unsupported-Windows constructor check; no capture permission was requested\n");
+        const auto& counters=borderlesscapture::detail::testCounters;
+        require(counters.permissionRequests==0 && counters.sessionCreations==0 && counters.sessionStarts==0,"Capability check requested permission or created/started capture");
+        printf("Permission requests=%u; session creations=%u; session starts=%u\n",counters.permissionRequests,counters.sessionCreations,counters.sessionStarts);
+        printf("PASS: border-free capability gate and executable-specific legacy policy\n");
+        return 0;
+    } catch(const std::exception& error) { fprintf(stderr,"Compatibility gate: %s\n",error.what()); return 1; }
+}
 struct ProducerMetrics {
     HANDLE mapping=nullptr;
     const gamecapture::Shared* shared=nullptr;
@@ -52,7 +82,7 @@ int recordApplication(const wchar_t* pidText,const wchar_t* outputPath,const wch
             auto until=native::clockTime()+8*native::second;
             while(native::clockTime()<until) { pipeline.tick(); Sleep(1); }
             pipeline.finish(); file->finish();
-            printf("Captured %u frames; fresh %llu; output %ux%u; backend=%s; encoder=%s; rate=%s\n",count,pipeline.testFreshFrames(),pipeline.width(),pipeline.height(),pipeline.testWindowCopy()?"window copy":"DirectX helper",utf8(pipeline.encoderName).c_str(),utf8(pipeline.frameRate()).c_str());
+            printf("Captured %u frames; fresh %llu; output %ux%u; backend=%s; encoder=%s; rate=%s\n",count,pipeline.testFreshFrames(),pipeline.width(),pipeline.height(),pipeline.testWindowCopy()?"window copy":pipeline.testBorderlessCapture()?"border-free Windows capture":"DirectX helper",utf8(pipeline.encoderName).c_str(),utf8(pipeline.frameRate()).c_str());
             if(count<120 || pipeline.testFreshFrames()<30) throw std::runtime_error("Application recording produced too few frames");
             printf("Application recording diagnostic passed: requested window captured without input or focus changes\n");
         }
@@ -128,12 +158,13 @@ struct Occluder {
 };
 }
 int wmain(int argc,wchar_t** argv) {
+    if(argc==2 && wcscmp(argv[1],L"--compatibility-gate")==0) return compatibilityGate();
     if(argc==5 && wcscmp(argv[1],L"--record-application")==0) return recordApplication(argv[2],argv[3],argv[4]);
     if(argc==4 && wcscmp(argv[1],L"--probe-application")==0) return probeApplication(argv[2],argv[3]);
     bool windowCopy=argc==4 && wcscmp(argv[3],L"--window-copy")==0;
     bool autoFallback=argc==4 && wcscmp(argv[3],L"--auto-fallback")==0;
-    bool expectedWindowCopy=windowCopy || autoFallback;
-    if(argc!=3 && !expectedWindowCopy) { fprintf(stderr,"Usage: GameCaptureTest fixture-pid output.mp4 [--window-copy|--auto-fallback]\n       GameCaptureTest --probe-application PID absolute-temp-directory\n       GameCaptureTest --record-application PID output.mp4 absolute-temp-directory\n"); return 2; }
+    bool rejectWindowCopy=argc==4 && wcscmp(argv[3],L"--reject-window-copy")==0;
+    if(argc!=3 && !windowCopy && !autoFallback && !rejectWindowCopy) { fprintf(stderr,"Usage: GameCaptureTest fixture-pid output.mp4 [--window-copy|--auto-fallback|--reject-window-copy]\n       GameCaptureTest --compatibility-gate\n       GameCaptureTest --probe-application PID absolute-temp-directory\n       GameCaptureTest --record-application PID output.mp4 absolute-temp-directory\n"); return 2; }
     try {
         native::check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"Initialize test COM"); timeBeginPeriod(1); SetProcessDPIAware();
         auto temporary=std::filesystem::absolute(std::filesystem::path(argv[2])).parent_path().wstring();
@@ -144,15 +175,37 @@ int wmain(int argc,wchar_t** argv) {
         if(!target.pid || !target.window) throw std::runtime_error("The PID does not own a visible PlastumRec game fixture");
         RECT client{}; if(!GetClientRect(target.window,&client)) throw std::runtime_error("Cannot read fixture client size");
         Settings cfg; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=false; cfg.microphone=false;
-        cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.forceWindowCopy=windowCopy;
+        cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.forceWindowCopy=windowCopy || rejectWindowCopy;
         auto noHelper=[&] {
             for(auto& module:gamecapture::detail::modules(target.pid))
                 if(module.name==L"plastumreccapture.dll") throw std::runtime_error("Forced window copy loaded a capture helper");
         };
+        if(rejectWindowCopy) {
+            borderlesscapture::detail::testCounters={};
+            uint64_t started=0; std::wstring path;
+            require(gamecapture::detail::processIdentity(target.pid,path,started),"Cannot identify owned policy fixture");
+            require(!gamecapture::allowsWindowCopy(path),"Policy fixture does not have a blocked executable identity");
+            bool rejected=false;
+            try { native::Desktop blocked(cfg); }
+            catch(const std::runtime_error& error) { rejected=std::string(error.what()).find("window-copy fallback is disabled")!=std::string::npos; if(!rejected) throw; }
+            require(rejected,"The recorder allowed the disabled legacy fallback for Dota 2");
+            const auto& counters=borderlesscapture::detail::testCounters;
+            require(counters.permissionRequests==0 && counters.sessionCreations==0 && counters.sessionStarts==0,"Forced legacy policy test unexpectedly requested Windows capture");
+            noHelper();
+            require(!std::filesystem::exists(argv[2]),"Rejected capture unexpectedly created a recording");
+            printf("PASS: production recorder rejected owned dota2.exe fixture before legacy capture\n");
+            timeEndPeriod(1); CoUninitialize(); return 0;
+        }
+        const bool expectedBorderless=autoFallback && borderlesscapture::Capture::available();
+        const bool expectedWindowCopy=windowCopy || (autoFallback && !expectedBorderless);
+        wchar_t quietValue[8]{};
+        if(expectedBorderless && GetEnvironmentVariableW(L"PLASTUMREC_TEST_OFFSCREEN",quietValue,DWORD(std::size(quietValue))) && quietValue[0]==L'1')
+            throw std::runtime_error("Quiet automatic-fallback test cannot request Windows capture permission; run this branch only in an explicitly interactive test");
         unsigned count=0;
         {
             native::Desktop desktop(cfg); native::NvEncoder encoder; encoder.init(desktop,cfg);
             if(desktop.testWindowCopy()!=expectedWindowCopy) throw std::runtime_error("Unexpected capture backend");
+            if(desktop.testBorderlessCapture()!=expectedBorderless) throw std::runtime_error("Unexpected border-free Windows capture backend");
             if(windowCopy) noHelper();
             if(autoFallback) {
                 bool attempted=false; for(auto& module:gamecapture::detail::modules(target.pid)) if(module.name==L"plastumreccapture.dll") attempted=true;
@@ -161,7 +214,7 @@ int wmain(int argc,wchar_t** argv) {
             if(desktop.width!=(UINT(client.right)&~1u) || desktop.height!=(UINT(client.bottom)&~1u)) throw std::runtime_error("Capture output does not match the fixture's native client dimensions");
             native::Mp4 output(argv[2],desktop.width,desktop.height,cfg.fps,false);
             std::unique_ptr<ProducerMetrics> producer;
-            if(!expectedWindowCopy) producer=std::make_unique<ProducerMetrics>(target.pid);
+            if(!expectedWindowCopy && !expectedBorderless) producer=std::make_unique<ProducerMetrics>(target.pid);
             LONG64 publishedBefore=producer?producer->frames():0;
             auto receive=[&](native::Packet packet) { output.put(packet); ++count; };
             // A desktop crop would record this solid magenta covering window.
@@ -180,12 +233,12 @@ int wmain(int argc,wchar_t** argv) {
             printf("Captured %u frames; fresh %llu; output %ux%u; fixture fully occluded\n",count,desktop.testFreshFrames(),desktop.width,desktop.height);
             if(producer) printf("Producer publications during capture: %lld (before=%lld, after=%lld)\n",publishedAfter-publishedBefore,publishedBefore,publishedAfter);
             else if(windowCopy) { noHelper(); printf("Window-copy backend used without a game helper\n"); }
-            else printf("Automatic fallback used window copy after a direct-helper attempt\n");
+            else printf("Automatic fallback used %s after a direct-helper attempt\n",expectedBorderless?"border-free Windows capture":"window copy");
             if(count<150) throw std::runtime_error("Too few encoded frames in six-second fixture capture");
         }
         if(autoFallback) {
             auto began=GetTickCount64(); native::Desktop restarted(cfg);
-            if(!restarted.testWindowCopy()) throw std::runtime_error("Automatic fallback restart changed backend");
+            if(restarted.testWindowCopy()!=expectedWindowCopy || restarted.testBorderlessCapture()!=expectedBorderless) throw std::runtime_error("Automatic fallback restart changed backend");
             printf("Automatic compatibility restart initialized in %llu ms\n",GetTickCount64()-began);
         }
         timeEndPeriod(1); CoUninitialize(); return 0;
