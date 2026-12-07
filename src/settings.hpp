@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 inline const int frameRates[]={24,30,60,120};
@@ -13,6 +14,8 @@ struct Settings {
     // The UI enables game capture. Desktop mode remains for isolated diagnostics.
     bool gameCapture=false;
     HWND gameWindow=nullptr;
+    DWORD gamePid=0;
+    uint64_t gameProcessStarted=0;
     std::wstring micId;
     WORD keys[2]={MAKEWORD(VK_F9,0),MAKEWORD(VK_F11,0)};
 };

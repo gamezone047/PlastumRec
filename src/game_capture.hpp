@@ -17,6 +17,18 @@ namespace gamecapture {
 class SourceEnded : public std::runtime_error {
 public: explicit SourceEnded(const char* message):std::runtime_error(message) {}
 };
+// Persist executablePath as the application's default, never a PID or HWND.
+// The remaining fields identify one live instance for this recorder session.
+struct Target {
+    HWND window=nullptr;
+    DWORD pid=0;
+    std::wstring title,executablePath,executableName;
+    uint64_t processStarted=0;
+};
+inline bool sameExecutablePath(const std::wstring& left,const std::wstring& right) {
+    return !left.empty() && !right.empty() &&
+        CompareStringOrdinal(left.c_str(),-1,right.c_str(),-1,TRUE)==CSTR_EQUAL;
+}
 namespace detail {
 using Microsoft::WRL::ComPtr;
 struct Handle {
@@ -52,6 +64,16 @@ inline std::vector<Module> modules(DWORD pid) {
 }
 inline bool is64Bit(HANDLE process) {
     BOOL wow=FALSE; return IsWow64Process(process,&wow) && !wow;
+}
+inline bool processIdentity(DWORD pid,std::wstring& path,uint64_t& started) {
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid));
+    if(!process || WaitForSingleObject(process.value,0)!=WAIT_TIMEOUT) return false;
+    wchar_t image[32768]; DWORD length=DWORD(std::size(image));
+    FILETIME created{},exited{},kernel{},user{};
+    if(!QueryFullProcessImageNameW(process.value,0,image,&length) ||
+       !GetProcessTimes(process.value,&created,&exited,&kernel,&user)) return false;
+    path.assign(image,length); started=(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+    return started!=0;
 }
 inline bool eligible(HWND window,DWORD& pid) {
     if(!IsWindowVisible(window) || GetAncestor(window,GA_ROOT)!=window || GetWindow(window,GW_OWNER) ||
@@ -89,6 +111,21 @@ inline BOOL CALLBACK enumerate(HWND window,LPARAM parameter) {
         }
         candidates.push_back({window,pid,area});
     }
+    return TRUE;
+}
+inline BOOL CALLBACK enumerateTargets(HWND window,LPARAM parameter) {
+    DWORD pid=0;
+    if(!eligible(window,pid)) return TRUE;
+    Target target; target.window=window; target.pid=pid;
+    if(!processIdentity(pid,target.executablePath,target.processStarted)) return TRUE;
+    // A window can disappear while processes/modules are being inspected.
+    DWORD currentPid=0; GetWindowThreadProcessId(window,&currentPid);
+    if(currentPid!=pid || !IsWindowVisible(window)) return TRUE;
+    wchar_t title[1024]{}; GetWindowTextW(window,title,int(std::size(title)));
+    target.title=title;
+    target.executableName=std::filesystem::path(target.executablePath).filename().wstring();
+    if(target.title.empty()) target.title=target.executableName;
+    reinterpret_cast<std::vector<Target>*>(parameter)->push_back(std::move(target));
     return TRUE;
 }
 inline std::filesystem::path temporaryRoot() {
@@ -135,6 +172,30 @@ inline bool sameFile(const std::wstring& path,const uint8_t* bytes,DWORD count) 
 
 inline void cleanup() noexcept {
     try { detail::cleanupStale(detail::temporaryRoot()); } catch(...) {}
+}
+
+inline std::vector<Target> listTargets() {
+    std::vector<Target> targets;
+    EnumWindows(detail::enumerateTargets,reinterpret_cast<LPARAM>(&targets));
+    std::sort(targets.begin(),targets.end(),[](const Target& left,const Target& right) {
+        const auto leftTitle=detail::lower(left.title),rightTitle=detail::lower(right.title);
+        if(leftTitle!=rightTitle) return leftTitle<rightTitle;
+        const auto leftPath=detail::lower(left.executablePath),rightPath=detail::lower(right.executablePath);
+        if(leftPath!=rightPath) return leftPath<rightPath;
+        if(left.pid!=right.pid) return left.pid<right.pid;
+        return uintptr_t(left.window)<uintptr_t(right.window);
+    });
+    return targets;
+}
+inline bool validateTarget(const Target& target) {
+    if(!target.window || !target.pid || !target.processStarted || target.executablePath.empty()) return false;
+    DWORD pid=0;
+    if(!detail::eligible(target.window,pid) || pid!=target.pid) return false;
+    std::wstring path; uint64_t started=0;
+    if(!detail::processIdentity(pid,path,started) || started!=target.processStarted ||
+       !sameExecutablePath(path,target.executablePath)) return false;
+    DWORD finalPid=0; GetWindowThreadProcessId(target.window,&finalPid);
+    return finalPid==target.pid && IsWindowVisible(target.window);
 }
 
 inline HWND selectTarget() {
@@ -236,12 +297,23 @@ class Capture {
         PostMessageW(target,WM_NULL,0,0);
 
     }
-    void initialize(int fps) {
+    void initialize(int fps,DWORD expectedPid,uint64_t expectedStarted) {
         if(!target || !IsWindow(target)) throw std::runtime_error("The selected game window is no longer available.");
         GetWindowThreadProcessId(target,&pid);
         if(!pid || pid==GetCurrentProcessId()) throw std::runtime_error("Select a game window to capture.");
+        if(expectedPid && pid!=expectedPid)
+            throw std::runtime_error("The selected application changed before capture started. Refresh the Application list and select it again.");
         process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid));
         if(!process) throw std::runtime_error(detail::failure("Cannot access the game; PlastumRec and the game must run with the same permissions"));
+        // Keep this process handle for the entire session. A stale HWND/PID
+        // selected by the UI must never attach to a replacement application.
+        FILETIME created{},exited{},kernel{},user{};
+        if(WaitForSingleObject(process.value,0)!=WAIT_TIMEOUT ||
+           !GetProcessTimes(process.value,&created,&exited,&kernel,&user))
+            throw std::runtime_error("The selected game closed before capture started.");
+        const uint64_t started=(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+        if(expectedStarted && started!=expectedStarted)
+            throw std::runtime_error("The selected application restarted before capture began. Refresh the Application list and select it again.");
         if(!detail::is64Bit(process.value)) throw std::runtime_error("Direct game capture currently supports 64-bit games only.");
         wchar_t name[80]; mappingName(name,pid);
         for(unsigned attempt=0;attempt<50;++attempt) {
@@ -275,7 +347,9 @@ class Capture {
         if(!sourceWidth || !sourceHeight) throw std::runtime_error("The game published an invalid capture size.");
     }
 public:
-    Capture(HWND window,int fps):target(window) { try { initialize(fps); } catch(...) { shutdown(); throw; } }
+    Capture(HWND window,int fps,DWORD expectedPid=0,uint64_t expectedStarted=0):target(window) {
+        try { initialize(fps,expectedPid,expectedStarted); } catch(...) { shutdown(); throw; }
+    }
     ~Capture() { shutdown(); }
     Capture(const Capture&)=delete;
     Capture& operator=(const Capture&)=delete;

@@ -178,7 +178,9 @@ public:
         ComPtr<IDXGIAdapter1> adapter; ComPtr<IDXGIOutput> out; DXGI_OUTPUT_DESC od{};
         UINT sourceW=0,sourceH=0; DXGI_FORMAT sourceFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
         if(cfg.gameCapture) {
-            game=std::make_unique<gamecapture::Capture>(cfg.gameWindow?cfg.gameWindow:gamecapture::selectTarget(),cfg.fps);
+            if(!cfg.gameWindow && (cfg.gamePid || cfg.gameProcessStarted))
+                throw std::runtime_error("The selected game window is no longer available. Refresh the Application list and select it again.");
+            game=std::make_unique<gamecapture::Capture>(cfg.gameWindow?cfg.gameWindow:gamecapture::selectTarget(),cfg.fps,cfg.gamePid,cfg.gameProcessStarted);
             LUID wanted=game->adapter();
             for(UINT i=0;;++i) {
                 ComPtr<IDXGIAdapter1> candidate; HRESULT hr=factory->EnumAdapters1(i,&candidate);

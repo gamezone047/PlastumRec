@@ -24,7 +24,7 @@ Keep the executable in a writable folder to save settings and install updates. R
 
 ## Use
 
-1. Run a supported 64-bit DirectX 11 or DirectX 12 game/application. Set the options below, then bring the game to the foreground and press **F9** to start capturing it. The app can also select a single eligible running application when Record/Start is clicked; if several candidates are open, focus the intended game and use F9. The selected application remains the capture source when you switch windows. There is no automatic desktop-capture fallback.
+1. Run a supported 64-bit DirectX 11 or DirectX 12 game/application and select it from **Application**. The list shows window titles, executable names and process IDs so you can distinguish several running applications. **Refresh** updates the list; opening the dropdown also refreshes it. Your choice is saved immediately and restored on the next launch, even if the application's window title or process ID changes. If the saved application is not running, its choice is retained; start it and refresh. If several windows of that application are running, choose the intended window. Click Record/Start or press **F9** to capture the selected application regardless of which window has focus. Stop before changing the capture source. There is no automatic desktop-capture fallback.
 2. Select the destination with **Browse**, then choose resolution, FPS, and video quality. Defaults are Native game resolution, 30 FPS, and Balanced quality.
 3. The large two-position switch selects **Record mode** on the left or **Replay mode** on the right. The selected half is highlighted. Click the desired side, use Left/Right while focused, or press Space to toggle. Clicking the selected mode does nothing. Changing the mode does not start an idle recorder. The selected mode is remembered between launches. Restoring Replay mode leaves the buffer idle until Start is pressed.
 4. In **Record mode**, one full-width **Record / Stop** button starts and finishes a normal MP4. Save replay is hidden.
@@ -217,3 +217,10 @@ Repeatable direct-capture checks (development only):
 .\scripts\test-game-lifecycle.ps1
 .\scripts\test-game-lifecycle.ps1 -Renderer dx12 -SourceEnd soak
 ```
+
+### v2.0.1 changes and checks
+
+- Added an Application selector and Refresh button. Explicit selection replaces foreground-based guessing, including when several graphics applications are running.
+- The selected executable is saved in `plastumrec.ini` and restored when the app is reopened. Missing applications retain their default; duplicate windows require an explicit choice. Window handles and process IDs are never saved as a persistent default.
+- Selection is locked during capture. Refresh preserves the selected live window, and starting capture validates its process identity so a stale window cannot redirect recording to another application.
+- Saved paths use an ASCII encoding of UTF-8 so non-English folder names survive existing ANSI settings files. UI checks cover persisted defaults, restarted applications, unavailable targets, duplicate windows and selection locking. A two-application integration check verifies F9 targets the chosen window while the other has focus and produces a decodable MP4.

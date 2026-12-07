@@ -1,5 +1,6 @@
 // Tests this application's own hidden controls, without launching or touching
-// the user's installed recorder, registering hotkeys, or starting capture.
+// the user's installed recorder. Selector-only mode does not start capture;
+// integration mode targets only explicitly supplied owned game fixtures.
 #define wWinMain recorderEntry
 #include "../src/main.cpp"
 #undef wWinMain
@@ -13,13 +14,138 @@ void pumpUntil(const std::function<bool()>& done) {
     }
     require(done(),"UI command did not complete");
 }
-int wmain() {
+void testGameSelector(HWND h) {
+    require(GetDlgItem(h,GAMEAPP) && GetDlgItem(h,GAMEREFRESH),"Game selector controls are missing");
+    require((GetWindowLongW(GetDlgItem(h,GAMEAPP),GWL_STYLE)&CBS_DROPDOWNLIST)==CBS_DROPDOWNLIST,"Game selector allows arbitrary typed targets");
+    auto candidate=[](uintptr_t window,DWORD pid,const wchar_t* title,const wchar_t* path) {
+        gamecapture::Target value; value.window=reinterpret_cast<HWND>(window); value.pid=pid;
+        value.title=title; value.executablePath=path; value.executableName=fs::path(path).filename().wstring(); value.processStarted=pid*100ull;
+        return value;
+    };
+    auto first=candidate(0x10001,17001,L"First game",L"G:\\Games\\First\\Game.exe");
+    auto second=candidate(0x10002,17002,L"Second game",L"G:\\Games\\Second\\Game.exe");
+    auto duplicate=candidate(0x10003,17003,L"Second game — another instance",second.executablePath.c_str());
+    configPath=L"G:\\Codex\\Temp\\plastumrec-v201-selector-ui.ini";
+    WritePrivateProfileStringW(L"Settings",L"GameExecutable",nullptr,configPath.c_str());
+    WritePrivateProfileStringW(L"Settings",L"GameExecutableUtf8Hex",nullptr,configPath.c_str());
+    selectedGame={}; preferredGamePath.clear();
+    populateGameTargets({first,second});
+    require(selection(GAMEAPP)==0,"Multiple applications were selected implicitly");
+    SendDlgItemMessageW(h,GAMEAPP,CB_SETCURSEL,2,0);
+    SendMessageW(h,WM_COMMAND,MAKEWPARAM(GAMEAPP,CBN_SELCHANGE),(LPARAM)GetDlgItem(h,GAMEAPP));
+    require(selectedGame.window==second.window && preferredGamePath==second.executablePath,"Explicit application choice was not applied");
+    selectedGame={}; preferredGamePath.clear(); loadGamePreference();
+    require(preferredGamePath==second.executablePath,"Selected application was not persisted immediately");
+    populateGameTargets({second,first});
+    require(selection(GAMEAPP)==1 && selectedGame.window==second.window,"Refresh switched the selected application");
+    selectedGame={}; preferredGamePath.clear(); loadGamePreference();
+    populateGameTargets({first,second});
+    require(preferredGamePath==second.executablePath && selection(GAMEAPP)==2 && selectedGame.window==second.window,"Reopened picker lost the saved application default");
+    // A changed title/handle/PID is expected after an application restarts.
+    auto reopened=second; reopened.window=reinterpret_cast<HWND>(0x10004); reopened.pid=17004; reopened.processStarted=1700400;
+    reopened.title=L"Second game — new title";
+    selectedGame={}; populateGameTargets({first,reopened});
+    require(selectedGame.window==reopened.window,"Saved application was matched by stale title or window identity");
+    selectedGame={}; populateGameTargets({first,second,duplicate});
+    require(selection(GAMEAPP)==0 && !selectedGame.window,"Duplicate saved application instances were selected implicitly");
+    SendDlgItemMessageW(h,GAMEAPP,CB_SETCURSEL,3,0); rememberGameSelection();
+    populateGameTargets({duplicate,first,second});
+    require(selection(GAMEAPP)==1 && selectedGame.window==duplicate.window,"Refresh lost the explicitly selected instance");
+    populateGameTargets({first});
+    require(selection(GAMEAPP)==0 && !selectedGame.window && preferredGamePath==second.executablePath,"Closed application silently fell back to another program");
+    bool rejected=false;
+    try { (void)selectedGameTarget(); } catch(const std::exception&) { rejected=true; }
+    require(rejected,"Recording did not reject an unavailable selected application");
+    selectedGame={}; populateGameTargets({second});
+    rejected=false; try { (void)selectedGameTarget(); } catch(const std::exception&) { rejected=true; }
+    require(rejected,"Recording trusted a stale window/process identity");
+    require(gamecapture::sameExecutablePath(L"G:\\Games\\Second\\Game.exe",L"g:\\games\\second\\GAME.EXE"),"Saved application matching is case sensitive");
+    SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Capture active",true,false,false,false});
+    require(!IsWindowEnabled(GetDlgItem(h,GAMEAPP)) && !IsWindowEnabled(GetDlgItem(h,GAMEREFRESH)),"Capture target can change during recording");
+    SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Busy",false,false,true,false});
+    require(!IsWindowEnabled(GetDlgItem(h,GAMEAPP)) && !IsWindowEnabled(GetDlgItem(h,GAMEREFRESH)),"Capture target can change during a pending operation");
+    SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Ready",false,false,false,false});
+    require(IsWindowEnabled(GetDlgItem(h,GAMEAPP)) && IsWindowEnabled(GetDlgItem(h,GAMEREFRESH)),"Idle game selector remains disabled");
+    RECT source{},refresh{},mode{}; GetWindowRect(GetDlgItem(h,GAMEAPP),&source); GetWindowRect(GetDlgItem(h,GAMEREFRESH),&refresh); GetWindowRect(GetDlgItem(h,REPLAY),&mode);
+    require(source.right<=refresh.left && source.bottom<=mode.top,"Application selector overlaps its refresh button or mode switch");
+    auto unicode=candidate(0x10005,17005,L"Unicode game",L"G:\\Ігри з пробілами\\遊戲\\Game.exe");
+    selectedGame={}; preferredGamePath.clear(); populateGameTargets({unicode});
+    SendDlgItemMessageW(h,GAMEAPP,CB_SETCURSEL,1,0); rememberGameSelection();
+    selectedGame={}; preferredGamePath.clear(); loadGamePreference();
+    require(preferredGamePath==unicode.executablePath,"Saved application path lost Unicode characters or spaces");
+    populateGameTargets({unicode}); require(selectedGame.window==unicode.window,"Unicode application default was not restored");
+    WritePrivateProfileStringW(L"Settings",L"GameExecutableUtf8Hex",L"xyz",configPath.c_str()); loadGamePreference();
+    populateGameTargets({first}); require(preferredGamePath.empty() && !selectedGame.window,"Malformed saved application selected an unrelated program");
+    WritePrivateProfileStringW(L"Settings",L"GameExecutableUtf8Hex",nullptr,configPath.c_str());
+    WritePrivateProfileStringW(L"Settings",L"GameExecutable",first.executablePath.c_str(),configPath.c_str()); loadGamePreference();
+    require(preferredGamePath==first.executablePath,"Legacy saved application preference was not restored");
+    selectedGame={}; preferredGamePath.clear(); populateGameTargets({});
+}
+void testGameSelectorIntegration(HWND h,DWORD firstPid,DWORD secondPid,const fs::path& output) {
+    require(firstPid && secondPid && firstPid!=secondPid,"Two distinct fixture PIDs are required");
+    require(output.is_absolute(),"Integration output directory must be absolute"); fs::create_directories(output);
+    configPath=output/L"plastumrec.ini"; SetEnvironmentVariableW(L"PLASTUMREC_CAPTURE_TEMP",output.c_str());
+    auto fixtures=gamecapture::listTargets(); gamecapture::Target first,second;
+    for(auto& target:fixtures) {
+        wchar_t cls[80]{}; GetClassNameW(target.window,cls,80);
+        if(wcscmp(cls,L"PlastumRecGameFixture")!=0) continue;
+        if(target.pid==firstPid) first=target; if(target.pid==secondPid) second=target;
+    }
+    require(first.window && second.window,"Both PIDs must own eligible PlastumRec game fixtures");
+    gamecapture::detail::Handle firstProcess(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,firstPid));
+    gamecapture::detail::Handle secondProcess(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,secondPid));
+    require(firstProcess && secondProcess,"Cannot observe owned fixture shutdown");
+    auto helpers=[](DWORD pid) { unsigned count=0; for(auto& module:gamecapture::detail::modules(pid)) if(module.name==L"plastumreccapture.dll") ++count; return count; };
+    require(!helpers(firstPid) && !helpers(secondPid),"Fixtures already contain a capture helper");
+    populateGameTargets(std::move(fixtures));
+    int firstIndex=-1; for(size_t i=0;i<gameTargets.size();++i) if(gameTargets[i].window==first.window) firstIndex=int(i)+1;
+    require(firstIndex>0,"First fixture is missing from the application selector");
+    SendDlgItemMessageW(h,GAMEAPP,CB_SETCURSEL,firstIndex,0);
+    SendMessageW(h,WM_COMMAND,MAKEWPARAM(GAMEAPP,CBN_SELCHANGE),(LPARAM)GetDlgItem(h,GAMEAPP));
+    require(sameGameInstance(selectedGame,first),"Combo selection did not choose the first fixture");
+    settings.gameCapture=true; settings.folder=output; settings.replayMode=false;
+    SetDlgItemTextW(h,FOLDER,output.c_str()); SendDlgItemMessageW(h,FPS,CB_SETCURSEL,2,0);
+    SendDlgItemMessageW(h,MICROPHONE,BM_SETCHECK,BST_UNCHECKED,0); SendDlgItemMessageW(h,SYSTEMAUDIO,BM_SETCHECK,BST_UNCHECKED,0);
+    for(int i=0;i<2;++i) SendDlgItemMessageW(h,hotkeyControls[i],HKM_SETHOTKEY,MAKEWORD(VK_F21+i,HOTKEYF_CONTROL|HOTKEYF_ALT|HOTKEYF_SHIFT),0);
+    settings=readSettings(); engine=std::make_unique<Engine>(settings);
+    // Both targets are our test applications; moving focus must not change the
+    // explicit selection when the hidden recorder receives the F9 command.
+    ShowWindow(second.window,SW_SHOW); SetForegroundWindow(second.window);
+    pumpUntil([&]{return GetForegroundWindow()==second.window;});
+    SendMessageW(h,WM_HOTKEY,1,0); pumpUntil([]{return captureActive && !commandPending;});
+    require(settings.gameWindow==first.window && settings.gamePid==first.pid && settings.gameProcessStarted==first.processStarted,"F9 captured the foreground application instead of the selected application");
+    require(helpers(firstPid)==1 && helpers(secondPid)==0,"Capture helper was not confined to the selected application");
+    Sleep(3000); SendMessageW(h,WM_HOTKEY,1,0); pumpUntil([]{return !captureActive && !commandPending;});
+    require(helpers(firstPid)==1 && helpers(secondPid)==0,"Stop changed the wrong application's helper state");
+    unsigned clips=0; for(auto& entry:fs::directory_iterator(output)) if(entry.path().extension()==L".mp4") {
+        require(entry.file_size()>1024,"Integration recording is empty"); ++clips; std::wcout<<L"CLIP "<<entry.path().wstring()<<std::endl;
+    }
+    require(clips==1,"Integration recording must create exactly one finalized MP4");
+    engine->send(-1); engine.reset();
+    MSG exitMessage; while(PeekMessageW(&exitMessage,h,WM_EXITREADY,WM_EXITREADY,PM_REMOVE)) {}
+    // Close the exact validated fixture HWNDs; .NET MainWindowHandle discovery
+    // can miss our no-activate test windows after another window loses focus.
+    require(PostMessageW(first.window,WM_CLOSE,0,0) && PostMessageW(second.window,WM_CLOSE,0,0),"Cannot close the owned fixture windows");
+    require(WaitForSingleObject(firstProcess.value,5000)==WAIT_OBJECT_0 && WaitForSingleObject(secondProcess.value,5000)==WAIT_OBJECT_0,"Owned fixtures did not finish native process shutdown");
+    DWORD firstExit=1,secondExit=1;
+    require(GetExitCodeProcess(firstProcess.value,&firstExit) && GetExitCodeProcess(secondProcess.value,&secondExit) && !firstExit && !secondExit,"Owned fixture exited unsuccessfully");
+    std::cout<<"Game selector integration passed: selected first fixture while second was foreground; F9 start/stop and helper isolation verified\n";
+}
+int wmain(int argc,wchar_t** argv) {
     try {
         auto instance=GetModuleHandleW(nullptr); CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
         INITCOMMONCONTROLSEX cc{sizeof(cc),ICC_WIN95_CLASSES}; InitCommonControlsEx(&cc);
         WNDCLASSW cls{}; cls.hInstance=instance; cls.lpfnWndProc=wndProc; cls.lpszClassName=L"PlastumRecUiContract"; cls.hbrBackground=darkBackground; RegisterClassW(&cls);
-        HWND h=CreateWindowW(cls.lpszClassName,L"Hidden UI contract",WS_OVERLAPPED,0,0,608,950,nullptr,nullptr,instance,nullptr);
+        HWND h=CreateWindowW(cls.lpszClassName,L"Hidden UI contract",WS_OVERLAPPED,0,0,uiWidth,uiHeight+40,nullptr,nullptr,instance,nullptr);
         require(h!=nullptr,"UI creation failed");
+        if(argc==5 && wcscmp(argv[1],L"--selector-integration")==0) {
+            testGameSelectorIntegration(h,wcstoul(argv[2],nullptr,10),wcstoul(argv[3],nullptr,10),fs::path(argv[4]));
+            DestroyWindow(h); CoUninitialize(); return 0;
+        }
+        testGameSelector(h);
+        if(argc==2 && wcscmp(argv[1],L"--selector-only")==0) {
+            DestroyWindow(h); CoUninitialize(); std::cout<<"Game selector contract passed: explicit choice, refresh, saved default, duplicate instances, stale targets and capture gating\n"; return 0;
+        }
         require(settings.systemAudio,"System audio default is off");
         for(int id:{PRIORITIZE,DISPLAY,CHECKUPDATE,STOP,HKSTOP,ENCODER}) require(GetDlgItem(h,id)==nullptr,"Removed control still exists");
         require(textOf(REPLAY)==L"Record mode selected","Wrong initial switch state");
