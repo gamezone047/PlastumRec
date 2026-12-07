@@ -141,7 +141,12 @@ class Engine {
                     if(!replay) { recordingPath=outputPath(L"Recording"); waitingKey=true; }
                     recording=true; capture->keyframe();
                 }
-            } else { trim(); }
+            } else {
+                // Brightness changes affect only newly captured frames. They
+                // neither split a manual file nor discard buffered replay.
+                if(capture) capture->setBrightness(cfg.brightness);
+                trim();
+            }
             publish(restart && resume?(replay?L"Live settings applied - replay buffer restarted | ":L"Live settings applied - continuing in a new MP4 | ")+state():L"Settings saved | "+state());
         }
         else if(c.action==REPLAY) {

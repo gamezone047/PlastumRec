@@ -1,7 +1,7 @@
 param(
     [string]$OutputDirectory = 'G:\Codex\Temp\plastumrec-game-tests',
     [ValidateSet('both', 'dx11', 'dx12')][string]$Renderer = 'both',
-    [ValidateSet('both', 'close', 'resize', 'soak')][string]$SourceEnd = 'both',
+    [ValidateSet('both', 'close', 'resize', 'soak', 'brightness', 'brightness-manual')][string]$SourceEnd = 'both',
     [switch]$WindowCopy,
     [switch]$Quiet
 )

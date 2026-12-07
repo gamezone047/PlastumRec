@@ -32,8 +32,8 @@ namespace Gdiplus { using std::min; using std::max; }
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 constexpr UINT WM_UPDATE = WM_APP + 1, WM_EXITREADY = WM_APP + 2, WM_REPLAYSAVED = WM_APP + 3;
-enum { RECORD=101, STOP, SAVE, REPLAY, APPLY, BROWSE, OPEN, FOLDER, DURATION, FPS, QUALITY, DISPLAY, ENCODER, HKREC, HKSTOP, HKSAVE, STATUS, RESOLUTION, MICROPHONE, MICDEVICE, BRAND, ABOUT, CHECKUPDATE, UPDATESTATUS, SYSTEMAUDIO, PRIORITIZE, MODEBADGE, DURATIONLABEL, GAMEAPP, GAMEREFRESH, GAMELABEL };
-constexpr int uiWidth=608,uiHeight=936;
+enum { RECORD=101, STOP, SAVE, REPLAY, APPLY, BROWSE, OPEN, FOLDER, DURATION, FPS, QUALITY, DISPLAY, ENCODER, HKREC, HKSTOP, HKSAVE, STATUS, RESOLUTION, MICROPHONE, MICDEVICE, BRAND, ABOUT, CHECKUPDATE, UPDATESTATUS, SYSTEMAUDIO, PRIORITIZE, MODEBADGE, DURATIONLABEL, GAMEAPP, GAMEREFRESH, GAMELABEL, BRIGHTNESS, BRIGHTNESSVALUE, BRIGHTNESSRESET };
+constexpr int uiWidth=608,uiHeight=968;
 HWND windowHandle{};
 fs::path appDir, configPath;
 HFONT uiFont{}, titleFont{};
@@ -215,6 +215,9 @@ gamecapture::Target selectedGameTarget() {
 constexpr int hotkeyControls[]={HKREC,HKSAVE};
 constexpr int hotkeyIds[]={1,3}; // Retain legacy action IDs; ID 2 is retired.
 constexpr int hotkeyStorage[]={0,2}; // Preserve existing custom Start/Stop and Save keys.
+int loadBrightnessSetting() {
+    return std::clamp(int(GetPrivateProfileIntW(L"Settings",L"Brightness",100,configPath.c_str())),25,200);
+}
 void loadModeAndKeys(Settings& target) {
     target.encoder=0;
     target.replayMode=GetPrivateProfileIntW(L"Settings",L"ReplayMode",0,configPath.c_str())!=0;
@@ -243,6 +246,7 @@ void rememberMode(bool replay) {
 void saveSettings() {
     auto put=[&](const wchar_t* k,const std::wstring& v) { if(!WritePrivateProfileStringW(L"Settings",k,v.c_str(),configPath.c_str())) throw std::runtime_error("Cannot save settings beside the application."); };
     put(L"Folder",settings.folder.wstring()); put(L"Seconds",std::to_wstring(settings.seconds)); put(L"FPS",std::to_wstring(settings.fps)); put(L"Quality",std::to_wstring(settings.quality));
+    put(L"Brightness",std::to_wstring(settings.brightness));
     put(L"ReplayMode",settings.replayMode?L"1":L"0");
     WritePrivateProfileStringW(L"Settings",L"Encoder",nullptr,configPath.c_str());
     WritePrivateProfileStringW(L"Settings",L"Hotkey1",nullptr,configPath.c_str());
@@ -258,6 +262,7 @@ Settings readSettings() {
     next.seconds=number(textOf(DURATION),4,3600);
     next.fps=frameRates[std::clamp(selection(FPS),0,3)]; next.resolution=std::clamp(selection(RESOLUTION),0,4);
     int qualityValues[]={22,26,30}; next.quality=qualityValues[selection(QUALITY)]; next.encoder=0;
+    next.brightness=std::clamp(int(SendDlgItemMessageW(windowHandle,BRIGHTNESS,TBM_GETPOS,0,0)),25,200);
     next.systemAudio=SendDlgItemMessageW(windowHandle,SYSTEMAUDIO,BM_GETCHECK,0,0)==BST_CHECKED;
     next.microphone=SendDlgItemMessageW(windowHandle,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED;
     int mic=selection(MICDEVICE);
@@ -336,27 +341,59 @@ void createUI() {
     int fpsIndex=1; for(int i=0;i<4;++i) if(frameRates[i]==settings.fps) fpsIndex=i;
     combo(FPS,310,448,270,{L"24 FPS",L"30 FPS",L"60 FPS",L"120 FPS"},fpsIndex);
     label(L"Video quality",24,494); combo(QUALITY,310,488,270,{L"High quality",L"Balanced",L"Smaller files"},settings.quality==22?0:settings.quality==30?2:1);
-    control(L"BUTTON",L"Include microphone audio",MICROPHONE,24,528,280,30,WS_TABSTOP|BS_AUTOCHECKBOX);
+    label(L"Output brightness",24,530,270);
+    auto brightness=control(TRACKBAR_CLASSW,L"Output brightness",BRIGHTNESS,310,524,146,30,WS_TABSTOP|TBS_HORZ|TBS_NOTICKS);
+    SendMessageW(brightness,TBM_SETRANGE,FALSE,MAKELPARAM(25,200));
+    SendMessageW(brightness,TBM_SETPAGESIZE,0,10);
+    SendMessageW(brightness,TBM_SETPOS,TRUE,std::clamp(settings.brightness,25,200));
+    control(L"STATIC",(std::to_wstring(std::clamp(settings.brightness,25,200))+L"%").c_str(),BRIGHTNESSVALUE,462,530,48,22,SS_RIGHT);
+    control(L"BUTTON",L"Reset",BRIGHTNESSRESET,518,524,62,30,WS_TABSTOP|BS_OWNERDRAW);
+    control(L"BUTTON",L"Include microphone audio",MICROPHONE,24,564,280,30,WS_TABSTOP|BS_AUTOCHECKBOX);
     SendDlgItemMessageW(windowHandle,MICROPHONE,BM_SETCHECK,settings.microphone?BST_CHECKED:BST_UNCHECKED,0);
     std::vector<std::wstring> micNames; int micIndex=settings.micId.empty()?0:-1;
     for(size_t i=0;i<microphones.size();++i) { micNames.push_back(microphones[i].name); if(microphones[i].id==settings.micId) micIndex=(int)i; }
     if(micNames.empty()) { micNames.push_back(L"No microphone detected"); micIndex=0; }
-    combo(MICDEVICE,310,528,270,micNames,micIndex);
+    combo(MICDEVICE,310,564,270,micNames,micIndex);
     EnableWindow(GetDlgItem(windowHandle,MICDEVICE),settings.microphone&&!microphones.empty());
-    control(L"BUTTON",L"Include system audio",SYSTEMAUDIO,24,564,280,28,WS_TABSTOP|BS_AUTOCHECKBOX);
+    control(L"BUTTON",L"Include system audio",SYSTEMAUDIO,24,600,280,28,WS_TABSTOP|BS_AUTOCHECKBOX);
     SendDlgItemMessageW(windowHandle,SYSTEMAUDIO,BM_SETCHECK,settings.systemAudio?BST_CHECKED:BST_UNCHECKED,0);
-    label(L"Save folder",24,604); control(L"EDIT",settings.folder.c_str(),FOLDER,24,628,454,28,WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL);
-    control(L"BUTTON",L"Browse...",BROWSE,486,627,94,30,WS_TABSTOP|BS_OWNERDRAW);
-    label(L"GLOBAL HOTKEYS",24,678); label(L"Start / Stop",24,706,270); label(L"Save replay",310,706,270);
-    for(int i=0;i<2;++i) { auto h=control(HOTKEY_CLASSW,L"",hotkeyControls[i],24+i*286,730,270,30,WS_TABSTOP|WS_BORDER); SendMessageW(h,HKM_SETHOTKEY,settings.keys[i],0); }
-    control(L"BUTTON",L"Open save folder",OPEN,24,782,270,36,WS_TABSTOP|BS_OWNERDRAW);
-    control(L"BUTTON",L"About",ABOUT,310,782,270,36,WS_TABSTOP|BS_OWNERDRAW);
-    control(L"STATIC",(L"v"+updater::widen(PLASTUMREC_VERSION)).c_str(),UPDATESTATUS,24,834,556,24,SS_LEFTNOWORDWRAP|SS_ENDELLIPSIS);
-    control(L"STATIC",replayActive?L"Replay ready. Press Start to begin.":L"Ready. Press Record to begin.",STATUS,24,868,556,52);
+    label(L"Save folder",24,640); control(L"EDIT",settings.folder.c_str(),FOLDER,24,664,454,28,WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL);
+    control(L"BUTTON",L"Browse...",BROWSE,486,663,94,30,WS_TABSTOP|BS_OWNERDRAW);
+    label(L"GLOBAL HOTKEYS",24,714); label(L"Start / Stop",24,742,270); label(L"Save replay",310,742,270);
+    for(int i=0;i<2;++i) { auto h=control(HOTKEY_CLASSW,L"",hotkeyControls[i],24+i*286,766,270,30,WS_TABSTOP|WS_BORDER); SendMessageW(h,HKM_SETHOTKEY,settings.keys[i],0); }
+    control(L"BUTTON",L"Open save folder",OPEN,24,818,270,36,WS_TABSTOP|BS_OWNERDRAW);
+    control(L"BUTTON",L"About",ABOUT,310,818,270,36,WS_TABSTOP|BS_OWNERDRAW);
+    control(L"STATIC",(L"v"+updater::widen(PLASTUMREC_VERSION)).c_str(),UPDATESTATUS,24,870,556,24,SS_LEFTNOWORDWRAP|SS_ENDELLIPSIS);
+    control(L"STATIC",replayActive?L"Replay ready. Press Start to begin.":L"Ready. Press Record to begin.",STATUS,24,904,556,52);
     EnableWindow(GetDlgItem(windowHandle,SAVE),FALSE); refreshModeUI();
 }
 LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     try {
+        if(msg==WM_NOTIFY && lp) {
+            auto header=reinterpret_cast<NMHDR*>(lp);
+            if(header->idFrom==BRIGHTNESS && header->code==NM_CUSTOMDRAW) {
+                auto& d=*reinterpret_cast<NMCUSTOMDRAW*>(lp);
+                if(d.dwDrawStage==CDDS_PREPAINT) { FillRect(d.hdc,&d.rc,darkBackground); return CDRF_NOTIFYITEMDRAW; }
+                if(d.dwDrawStage==CDDS_ITEMPREPAINT) {
+                    bool enabled=IsWindowEnabled(header->hwndFrom)!=FALSE;
+                    if(d.dwItemSpec==TBCD_CHANNEL || d.dwItemSpec==TBCD_THUMB) {
+                        COLORREF color=d.dwItemSpec==TBCD_CHANNEL?RGB(73,77,83):enabled?RGB(224,47,63):RGB(100,105,113);
+                        HBRUSH brush=CreateSolidBrush(color); auto oldBrush=SelectObject(d.hdc,brush),oldPen=SelectObject(d.hdc,GetStockObject(NULL_PEN));
+                        RoundRect(d.hdc,d.rc.left,d.rc.top,d.rc.right,d.rc.bottom,6,6);
+                        SelectObject(d.hdc,oldBrush); SelectObject(d.hdc,oldPen); DeleteObject(brush);
+                        if(d.dwItemSpec==TBCD_THUMB && GetFocus()==header->hwndFrom) { RECT focus=d.rc; InflateRect(&focus,2,2); DrawFocusRect(d.hdc,&focus); }
+                    }
+                    return CDRF_SKIPDEFAULT;
+                }
+                return CDRF_DODEFAULT;
+            }
+        }
+        if(msg==WM_HSCROLL && lp && (HWND)lp==GetDlgItem(h,BRIGHTNESS)) {
+            if(shuttingDown || !IsWindowEnabled((HWND)lp)) return 0;
+            int value=std::clamp(int(SendMessageW((HWND)lp,TBM_GETPOS,0,0)),25,200);
+            setText(BRIGHTNESSVALUE,std::to_wstring(value)+L"%");
+            settingsPending=true; SetTimer(h,2,200,nullptr); return 0;
+        }
         if(msg==WM_CTLCOLORSTATIC || msg==WM_CTLCOLOREDIT || msg==WM_CTLCOLORLISTBOX || msg==WM_CTLCOLORBTN) {
             bool field=msg==WM_CTLCOLOREDIT || msg==WM_CTLCOLORLISTBOX;
             wchar_t cls[64]; GetClassNameW((HWND)lp,cls,64); if(wcscmp(cls,L"Edit")==0 || wcscmp(cls,HOTKEY_CLASSW)==0) field=true;
@@ -407,6 +444,11 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 else if(HIWORD(wp)==CBN_SELCHANGE) rememberGameSelection();
                 return 0;
             }
+            if(id==BRIGHTNESSRESET) {
+                if(!IsWindowEnabled(GetDlgItem(h,BRIGHTNESSRESET))) return 0;
+                SendDlgItemMessageW(h,BRIGHTNESS,TBM_SETPOS,TRUE,100); setText(BRIGHTNESSVALUE,L"100%");
+                autoApplySettings(); return 0;
+            }
             if(msg==WM_COMMAND && engine) {
                 UINT event=HIWORD(wp);
                 bool instant=(id==MICROPHONE || id==SYSTEMAUDIO) && event==BN_CLICKED;
@@ -431,7 +473,7 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                     applySettings(false);
                     if(settings.gameCapture) { settings.gameWindow=target.window; settings.gamePid=target.pid; settings.gameProcessStarted=target.processStarted; }
                 }
-                for(int button:{RECORD,SAVE,REPLAY,BROWSE,FOLDER,DURATION,FPS,QUALITY,HKREC,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO,GAMEAPP,GAMEREFRESH}) EnableWindow(GetDlgItem(h,button),FALSE);
+                for(int button:{RECORD,SAVE,REPLAY,BROWSE,FOLDER,DURATION,FPS,QUALITY,HKREC,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO,GAMEAPP,GAMEREFRESH,BRIGHTNESS,BRIGHTNESSVALUE,BRIGHTNESSRESET}) EnableWindow(GetDlgItem(h,button),FALSE);
                 commandPending=true; engine->send(id,id==RECORD?settings:Settings{}); setText(STATUS,L"Working...");
             } else if(id==BROWSE) browse(); else if(id==OPEN) { fs::create_directories(settings.folder); ShellExecuteW(h,L"open",settings.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); }
             return 0;
@@ -443,7 +485,7 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(!shuttingDown) {
                 EnableWindow(GetDlgItem(h,RECORD),!u->busy); EnableWindow(GetDlgItem(h,SAVE),u->replay&&u->buffered&&!u->busy); EnableWindow(GetDlgItem(h,REPLAY),!u->busy);
                 refreshModeUI();
-                for(int id:{BROWSE,FOLDER,DURATION,FPS,QUALITY,HKREC,HKSAVE,RESOLUTION,MICROPHONE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,id),!u->busy);
+                for(int id:{BROWSE,FOLDER,DURATION,FPS,QUALITY,HKREC,HKSAVE,RESOLUTION,MICROPHONE,SYSTEMAUDIO,BRIGHTNESS,BRIGHTNESSVALUE,BRIGHTNESSRESET}) EnableWindow(GetDlgItem(h,id),!u->busy);
                 EnableWindow(GetDlgItem(h,DURATION),!u->busy&&replayActive);
                 EnableWindow(GetDlgItem(h,MICDEVICE),!u->busy&&SendDlgItemMessageW(h,MICROPHONE,BM_GETCHECK,0,0)==BST_CHECKED&&!microphones.empty());
                 for(int id:{GAMEAPP,GAMEREFRESH}) EnableWindow(GetDlgItem(h,id),!u->busy&&!captureActive);
@@ -518,6 +560,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR commandLine,int show) {
     settings.resolution=std::clamp(get(L"Resolution",0),0,4); settings.microphone=get(L"Microphone",0)!=0; settings.systemAudio=get(L"SystemAudio",1)!=0;
     wchar_t mic[4096]; GetPrivateProfileStringW(L"Settings",L"MicId",L"",mic,4096,configPath.c_str()); settings.micId=mic;
     settings.quality=get(L"Quality",26); if(settings.quality!=22 && settings.quality!=30) settings.quality=26;
+    settings.brightness=loadBrightnessSetting();
     loadModeAndKeys(settings); replayActive=settings.replayMode;
     settings.gameCapture=true; loadGamePreference();
     WNDCLASSEXW wc{}; wc.cbSize=sizeof(wc); wc.lpfnWndProc=wndProc; wc.hInstance=instance; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(202)); wc.hbrBackground=darkBackground; wc.lpszClassName=L"PlastumRecWindow"; RegisterClassExW(&wc);

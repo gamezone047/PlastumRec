@@ -56,16 +56,18 @@ uintptr_t helperModule(DWORD pid,unsigned& count) {
 }
 int wmain(int argc,wchar_t** argv) {
     bool windowCopy=argc==5 && wcscmp(argv[4],L"--window-copy")==0;
-    if(argc!=4 && !windowCopy) { std::cerr<<"Usage: GameLifecycle fixture-pid output-directory close|resize|soak [--window-copy]\n"; return 2; }
+    if(argc!=4 && !windowCopy) { std::cerr<<"Usage: GameLifecycle fixture-pid output-directory close|resize|soak|brightness|brightness-manual [--window-copy]\n"; return 2; }
     Target target; target.pid=wcstoul(argv[1],nullptr,10); EnumWindows(findFixture,reinterpret_cast<LPARAM>(&target));
     if(!target.pid || !target.window) { std::cerr<<"PID must own our visible game fixture\n"; return 2; }
     bool resize=wcscmp(argv[3],L"resize")==0;
     bool soak=wcscmp(argv[3],L"soak")==0;
-    if(!resize && !soak && wcscmp(argv[3],L"close")!=0) return 2;
+    bool brightness=wcscmp(argv[3],L"brightness")==0;
+    bool brightnessManual=wcscmp(argv[3],L"brightness-manual")==0;
+    if(!resize && !soak && !brightness && !brightnessManual && wcscmp(argv[3],L"close")!=0) return 2;
     Settings cfg; cfg.folder=std::filesystem::absolute(argv[2]); std::filesystem::create_directories(cfg.folder);
     SetEnvironmentVariableW(L"PLASTUMREC_CAPTURE_TEMP",cfg.folder.c_str());
-    cfg.seconds=soak?(windowCopy?10:30):8; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=cfg.microphone=false;
-    cfg.replayMode=true; cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.forceWindowCopy=windowCopy;
+    cfg.seconds=brightness?15:soak?(windowCopy?10:30):8; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=cfg.microphone=false;
+    cfg.replayMode=!brightnessManual; cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.forceWindowCopy=windowCopy;
     Engine engine(cfg);
     try {
         if(soak) {
@@ -101,6 +103,28 @@ int wmain(int argc,wchar_t** argv) {
         engine.send(RECORD,cfg); waitUntil([] { return running.load(); },15000,"Replay did not start"); Sleep(3000);
         unsigned helpers=0; uintptr_t first=helperModule(target.pid,helpers);
         require(windowCopy?helpers==0:bool(first && helpers==1),"Wrong helper count for the selected capture backend");
+        if(brightnessManual) {
+            cfg.brightness=50; engine.send(APPLY,cfg); Sleep(3000);
+            require(running && !failed,"Live brightness stopped manual recording");
+            engine.send(STOP); waitUntil([] { return !running.load(); },5000,"Manual brightness recording did not stop");
+            unsigned clips=0; for(auto& entry:std::filesystem::directory_iterator(cfg.folder)) if(entry.path().extension()==L".mp4") ++clips;
+            require(clips==1,"Live brightness split manual recording into multiple files");
+            std::cout<<"PASS: live brightness retained one continuous manual recording\n";
+            engine.send(-1); return 0;
+        }
+        if(brightness) {
+            cfg.brightness=50; engine.send(APPLY,cfg); Sleep(3000);
+            require(running && !failed,"Live brightness change stopped capture");
+            engine.send(SAVE); waitUntil([] { return saves.load()==1; },5000,"First brightness replay save failed");
+            require(savedSeconds>5.0,"Brightness change restarted capture or discarded earlier replay");
+            cfg.brightness=150; engine.send(APPLY,cfg); Sleep(3000);
+            require(running && !failed,"Second brightness change stopped capture");
+            engine.send(SAVE); waitUntil([] { return saves.load()==2; },5000,"Second brightness replay save failed");
+            require(savedSeconds>2 && !overlaps,"Live brightness replay intervals overlapped or were lost");
+            engine.send(STOP); waitUntil([] { return !running.load(); },5000,"Brightness capture did not stop");
+            std::cout<<"PASS: live brightness changes retained earlier replay and saved two unique intervals totaling "<<savedTotal<<" seconds\n";
+            engine.send(-1); return 0;
+        }
         engine.send(STOP); waitUntil([] { return !running.load(); },5000,"First stop timed out");
         require(buffered && !failed,"Stop discarded the replay");
         unsigned stoppedHelpers=0; require(helperModule(target.pid,stoppedHelpers)==first && stoppedHelpers==(windowCopy?0u:1u),"Stop changed the expected helper state");

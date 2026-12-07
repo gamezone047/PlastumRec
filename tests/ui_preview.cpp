@@ -22,9 +22,9 @@ int wmain() {
     WNDCLASSW cls{}; cls.hInstance=GetModuleHandleW(nullptr); cls.lpfnWndProc=wndProc; cls.lpszClassName=L"PlastumRecPreview"; cls.hbrBackground=darkBackground; RegisterClassW(&cls);
     auto h=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,cls.lpszClassName,L"UI preview",WS_POPUP,0,0,uiWidth,uiHeight,nullptr,nullptr,cls.hInstance,nullptr);
     try {
-        preview(h,L"G:\\Codex\\Temp\\plastumrec-v201-record.png");
+        preview(h,L"G:\\Codex\\Temp\\plastumrec-v203-record.png");
         SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Replay armed - press Start",false,true,false,false});
-        preview(h,L"G:\\Codex\\Temp\\plastumrec-v201-replay.png");
+        preview(h,L"G:\\Codex\\Temp\\plastumrec-v203-replay.png");
         DestroyWindow(h); std::cout<<"UI previews rendered\n"; return 0;
     } catch(const std::exception& e) {std::cerr<<e.what(); return 1;}
 }

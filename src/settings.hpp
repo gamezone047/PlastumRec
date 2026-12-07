@@ -10,6 +10,7 @@ inline const int outputHeights[]={0,720,1080,1440,2160};
 struct Settings {
     std::filesystem::path folder;
     int seconds=120, fps=30, quality=26, encoder=0, resolution=0;
+    int brightness=100; // Output RGB gain in percent; 100 leaves the picture unchanged.
     bool microphone=false, systemAudio=true, replayMode=false;
     // The UI enables game capture. Desktop mode remains for isolated diagnostics.
     bool gameCapture=false;

@@ -131,6 +131,37 @@ void testGameSelectorIntegration(HWND h,DWORD firstPid,DWORD secondPid,const fs:
     require(GetExitCodeProcess(firstProcess.value,&firstExit) && GetExitCodeProcess(secondProcess.value,&secondExit) && !firstExit && !secondExit,"Owned fixture exited unsuccessfully");
     std::cout<<"Game selector integration passed: selected first fixture while second was foreground; F9 start/stop and helper isolation verified\n";
 }
+void testBrightness(HWND h) {
+    require(Settings{}.brightness==100,"Brightness default must preserve the image");
+    require(GetDlgItem(h,BRIGHTNESS) && GetDlgItem(h,BRIGHTNESSVALUE) && GetDlgItem(h,BRIGHTNESSRESET),"Brightness controls are missing");
+    require(SendDlgItemMessageW(h,BRIGHTNESS,TBM_GETRANGEMIN,0,0)==25 && SendDlgItemMessageW(h,BRIGHTNESS,TBM_GETRANGEMAX,0,0)==200,"Brightness slider range is incorrect");
+    require(SendDlgItemMessageW(h,BRIGHTNESS,TBM_GETPOS,0,0)==100 && textOf(BRIGHTNESSVALUE)==L"100%","Brightness starts with a changed image");
+    configPath=L"G:\\Codex\\Temp\\plastumrec-v203-brightness-ui.ini";
+    WritePrivateProfileStringW(L"Settings",L"Brightness",nullptr,configPath.c_str()); require(loadBrightnessSetting()==100,"Missing saved brightness did not restore100%");
+    WritePrivateProfileStringW(L"Settings",L"Brightness",L"5",configPath.c_str()); require(loadBrightnessSetting()==25,"Saved low brightness was not clamped");
+    WritePrivateProfileStringW(L"Settings",L"Brightness",L"999",configPath.c_str()); require(loadBrightnessSetting()==200,"Saved high brightness was not clamped");
+    WritePrivateProfileStringW(L"Settings",L"Brightness",L"150",configPath.c_str()); require(loadBrightnessSetting()==150,"Valid saved brightness was not restored");
+    settings.folder=L"G:\\Codex\\Temp\\plastumrec-brightness-tests\\ui-output"; SetDlgItemTextW(h,FOLDER,settings.folder.c_str());
+    for(int i=0;i<2;++i) SendDlgItemMessageW(h,hotkeyControls[i],HKM_SETHOTKEY,MAKEWORD(VK_F21+i,HOTKEYF_CONTROL|HOTKEYF_ALT|HOTKEYF_SHIFT),0);
+    engine=std::make_unique<Engine>(settings);
+    SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Capture active",true,false,false,false});
+    for(int id:{BRIGHTNESS,BRIGHTNESSVALUE,BRIGHTNESSRESET}) require(IsWindowEnabled(GetDlgItem(h,id)),"Brightness cannot be changed during capture");
+    SendDlgItemMessageW(h,BRIGHTNESS,TBM_SETPOS,TRUE,50);
+    SendMessageW(h,WM_HSCROLL,MAKEWPARAM(TB_THUMBTRACK,50),(LPARAM)GetDlgItem(h,BRIGHTNESS));
+    require(textOf(BRIGHTNESSVALUE)==L"50%" && settingsPending && settings.brightness==100,"Brightness debounce/readout is incorrect");
+    SendMessageW(h,WM_TIMER,2,0); pumpUntil([] { return !commandPending; });
+    require(settings.brightness==50 && loadBrightnessSetting()==50,"Brightness did not apply and persist automatically");
+    SendMessageW(h,WM_COMMAND,MAKEWPARAM(BRIGHTNESSRESET,BN_CLICKED),(LPARAM)GetDlgItem(h,BRIGHTNESSRESET));
+    pumpUntil([] { return !commandPending; });
+    require(settings.brightness==100 && textOf(BRIGHTNESSVALUE)==L"100%" && loadBrightnessSetting()==100,"Brightness reset did not apply/persist 100%");
+    SendDlgItemMessageW(h,BRIGHTNESS,TBM_SETPOS,TRUE,999); require(readSettings().brightness==200,"Brightness upper bound failed");
+    SendDlgItemMessageW(h,BRIGHTNESS,TBM_SETPOS,TRUE,0); require(readSettings().brightness==25,"Brightness lower bound failed");
+    SendMessageW(h,WM_UPDATE,0,(LPARAM)new Update{L"Busy",false,false,true,false});
+    for(int id:{BRIGHTNESS,BRIGHTNESSVALUE,BRIGHTNESSRESET}) require(!IsWindowEnabled(GetDlgItem(h,id)),"Busy brightness controls remain enabled");
+    engine->send(-1); engine.reset();
+    MSG exitMessage; while(PeekMessageW(&exitMessage,h,WM_EXITREADY,WM_EXITREADY,PM_REMOVE)) {}
+    std::cout<<"Brightness UI contract passed: default, range, debounce, saved setting, reset and capture controls\n";
+}
 int wmain(int argc,wchar_t** argv) {
     try {
         auto instance=GetModuleHandleW(nullptr); CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
@@ -138,6 +169,9 @@ int wmain(int argc,wchar_t** argv) {
         WNDCLASSW cls{}; cls.hInstance=instance; cls.lpfnWndProc=wndProc; cls.lpszClassName=L"PlastumRecUiContract"; cls.hbrBackground=darkBackground; RegisterClassW(&cls);
         HWND h=CreateWindowW(cls.lpszClassName,L"Hidden UI contract",WS_OVERLAPPED,0,0,uiWidth,uiHeight+40,nullptr,nullptr,instance,nullptr);
         require(h!=nullptr,"UI creation failed");
+        if(argc==2 && wcscmp(argv[1],L"--brightness-only")==0) {
+            testBrightness(h); DestroyWindow(h); CoUninitialize(); return 0;
+        }
         if(argc==5 && wcscmp(argv[1],L"--selector-integration")==0) {
             testGameSelectorIntegration(h,wcstoul(argv[2],nullptr,10),wcstoul(argv[3],nullptr,10),fs::path(argv[4]));
             DestroyWindow(h); CoUninitialize(); return 0;

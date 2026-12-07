@@ -147,6 +147,7 @@ public:
 };
 
 #include "gpu_cursor.hpp"
+#include "gpu_brightness.hpp"
 
 // Selected-application capture; DXGI desktop capture is diagnostic-only.
 class Desktop {
@@ -175,8 +176,14 @@ class Desktop {
     ComPtr<ID3D11VideoProcessorInputView> inputView;
     ComPtr<ID3D11VideoProcessorInputView> rawInputView;
     ComPtr<ID3D11ShaderResourceView> rawView;
+    ComPtr<ID3D11ShaderResourceView> cursorView;
     ComPtr<ID3D11RenderTargetView> cursorTarget;
     GpuCursor pointer;
+    GpuBrightness brightnessPass;
+    ComPtr<ID3D11Texture2D> brightnessImage;
+    ComPtr<ID3D11RenderTargetView> brightnessTarget;
+    ComPtr<ID3D11VideoProcessorInputView> brightnessInputView;
+    int brightness=100;
     UINT sourceWidth=0,sourceHeight=0,frameNumber=0;
     ComPtr<ID3D11VideoProcessorOutputView> outputView;
     RECT desktop{}; bool haveFrame=false,ownsFrame=false,freshFrame=false;
@@ -286,17 +293,40 @@ public:
         videoContext->VideoProcessorSetStreamColorSpace(processor.Get(),0,&cs);
         cs.Nominal_Range=D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         videoContext->VideoProcessorSetOutputColorSpace(processor.Get(),&cs);
+        setBrightness(cfg.brightness);
     }
     ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
     bool fresh() const { return freshFrame; }
     void heartbeat() { if(game) game->heartbeat(); else if(windowCopy) windowCopy->heartbeat(); }
     std::wstring sourceName() const { if(!sourceWindow) return L""; wchar_t title[128]{}; GetWindowTextW(sourceWindow,title,128); return title; }
+    void setBrightness(int percent) {
+        percent=std::clamp(percent,25,200);
+        // Keep the neutral path identical. Allocate this fixed GPU surface
+        // only when the user first asks for an adjustment, then reuse it.
+        if(percent!=100 && !brightnessImage) {
+            D3D11_TEXTURE2D_DESC desc{}; raw->GetDesc(&desc);
+            ComPtr<ID3D11Texture2D> image;
+            ComPtr<ID3D11RenderTargetView> target;
+            ComPtr<ID3D11VideoProcessorInputView> input;
+            ComPtr<ID3D11ShaderResourceView> source;
+            check(device->CreateTexture2D(&desc,nullptr,&image),"Create output brightness texture");
+            check(device->CreateRenderTargetView(image.Get(),nullptr,&target),"Create brightness render target");
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{}; view.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
+            check(videoDevice->CreateVideoProcessorInputView(image.Get(),processorEnum.Get(),&view,&input),"Create brightness video view");
+            check(device->CreateShaderResourceView(cursor.Get(),nullptr,&source),"Create brightness cursor view");
+            brightnessPass.init(device.Get());
+            brightnessImage=image; brightnessTarget=target; brightnessInputView=input; cursorView=source;
+        }
+        brightness=percent;
+    }
 #ifdef PLASTUMREC_TEST_PATTERN
     bool testWindowCopy() const { return bool(windowCopy); }
     uint64_t testFreshFrames() const { return freshFrames; }
     RECT testBounds() const { return desktop; }
     void testFrame(unsigned index) {
-        uint32_t color=(index&1)?0xffffffffu:0xff000000u;
+        testSolid((index&1)?0xffffffffu:0xff000000u);
+    }
+    void testSolid(uint32_t color) {
         std::vector<uint32_t> pixels(size_t(sourceWidth)*sourceHeight,color);
         context->UpdateSubresource(raw.Get(),0,nullptr,pixels.data(),sourceWidth*4,0);
         synthetic=haveFrame=true;
@@ -353,7 +383,12 @@ public:
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         profileCursor=clockTime();
 #endif
-        D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.InputFrameOrField=frameNumber; stream.pInputSurface=showCursor?inputView.Get():rawInputView.Get();
+        ID3D11VideoProcessorInputView* processed=showCursor?inputView.Get():rawInputView.Get();
+        if(brightness!=100) {
+            brightnessPass.draw(context.Get(),showCursor?cursorView.Get():rawView.Get(),brightnessTarget.Get(),sourceWidth,sourceHeight,brightness);
+            processed=brightnessInputView.Get();
+        }
+        D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable=TRUE; stream.InputFrameOrField=frameNumber; stream.pInputSurface=processed;
         check(videoContext->VideoProcessorBlt(processor.Get(),outputView.Get(),frameNumber++,1,&stream),"Scale desktop frame on GPU");
         context->Flush();
 #ifdef PLASTUMREC_CAPTURE_PROFILE
@@ -766,6 +801,7 @@ public:
     bool testWindowCopy() const { return desktop->testWindowCopy(); }
 #endif
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
+    void setBrightness(int percent) { desktop->setBrightness(percent); cfg.brightness=std::clamp(percent,25,200); }
     void keyframe() { force=true; }
     int64_t waitTime() const {
         // Absolute frame slots prevent cumulative sleep/encode drift. Service

@@ -38,6 +38,10 @@ Keep the executable in a writable folder to save settings and install updates. R
 
 Settings still save and apply live, without an Apply button or a permanent explanatory label. Dropdowns and audio toggles apply immediately; typed values apply after a 500 ms pause. Custom Start/Stop and Save replay shortcuts are preserved. Duplicate or conflicting shortcuts are rejected. The main button and F9 both toggle capture. Repeated commands are ignored while a capture command is pending.
 
+**Output brightness** adjusts saved video from **25% to 200%**. **100%** preserves the original picture; lower values darken it, and higher values brighten it. **Reset** returns to 100%. The value is remembered between launches. Slider changes apply after a brief pause while dragging, including during active recording. They affect new frames without splitting the MP4 or clearing replay history; footage already buffered or saved retains its original brightness. The control does not alter the game, monitor brightness or Windows display settings.
+
+If recordings look overexposed, try a lower output brightness and compare a short clip. This is a manual adjustment of the captured SDR image. It cannot recover highlight detail that was already clipped during capture. OLED describes the panel technology; diagnosing HDR-related overexposure requires knowing the game's and Windows' HDR settings. Proper HDR capture preserves the HDR pixels and then converts them to SDR with tone mapping, as described in [Microsoft's HDR capture guidance](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range#capturing-hdr-and-wcg-screen-content). Full HDR capture and tone mapping are not implemented in this release.
+
 Changing resolution, FPS, quality, or audio safely finalizes the manual file and continues in a new MP4, or restarts replay history. Changing modes during capture continues in the new mode. Save wanted replay footage before changing capture format or mode. Replay length, destination, and shortcuts update without restarting capture. A new destination affects subsequently created files. Invalid partial text edits leave the last valid settings active. Closing PlastumRec finalizes manual recording and discards unsaved replay. If the game closes or its capture surface changes size, capture stops and any existing replay stays available to save. Start again after the game is ready.
 
 The recording-priority option and its GPU scheduling changes have been removed. Legacy PrioritizeRecording and Display entries are ignored and removed on the next settings save. Normal Windows GPU scheduling is used.
@@ -248,4 +252,21 @@ Silent development checks keep fixtures entirely outside the virtual desktop and
 .\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet
 .\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet -Renderer dx12 -SourceEnd soak
 .\scripts\test-filtered-startup.ps1 -Quiet
+```
+
+### v2.0.3 changes and checks
+
+- Added a dark Output brightness slider with a percentage readout and Reset button. The 25–200% value defaults to 100%, saves automatically and is restored on startup.
+- Brightness applies on the GPU before H.265 encoding, including the captured cursor. At 100% the adjustment pass is bypassed. Adjusted capture reuses one additional GPU image; no CPU image readback, runtime shader compiler or extra distributed files are required.
+- Live changes preserve a manual recording's file and the existing replay history. Already encoded footage is not changed retroactively.
+- The shader source is `src/brightness.hlsl`; regenerate its embedded bytecode with `scripts/build-brightness-shaders.ps1` after editing it.
+- Silent GPU tests verified exact identity at 100%, darker/brighter gradient and color-bar pixels, preserved black and alpha, and unchanged source pixels. One continuous H.265 encode switched 100% → 50% → 150% → 100%; the decoded neutral patch measured RGB 128 → 64 → 192 → 128 across its 240 frames.
+- Hidden UI tests covered the actual startup loader, missing/default and out-of-range values, automatic saving, reset, debounce and capture-state controls. Off-screen engine tests retained a single six-second manual file through a brightness change and saved two non-overlapping replay intervals totaling 9.05 seconds without discarding earlier footage. All outputs decoded with the expected brightness transitions.
+
+```powershell
+.\scripts\build-brightness-tests.ps1
+.\scripts\test-brightness.ps1
+.\scripts\build-game-tests.ps1 -ReuseHelper
+.\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet -Renderer dx12 -SourceEnd brightness
+.\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet -Renderer dx12 -SourceEnd brightness-manual
 ```
