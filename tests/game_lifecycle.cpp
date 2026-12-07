@@ -55,7 +55,8 @@ uintptr_t helperModule(DWORD pid,unsigned& count) {
 }
 }
 int wmain(int argc,wchar_t** argv) {
-    if(argc!=4) { std::cerr<<"Usage: GameLifecycle fixture-pid output-directory close|resize|soak\n"; return 2; }
+    bool windowCopy=argc==5 && wcscmp(argv[4],L"--window-copy")==0;
+    if(argc!=4 && !windowCopy) { std::cerr<<"Usage: GameLifecycle fixture-pid output-directory close|resize|soak [--window-copy]\n"; return 2; }
     Target target; target.pid=wcstoul(argv[1],nullptr,10); EnumWindows(findFixture,reinterpret_cast<LPARAM>(&target));
     if(!target.pid || !target.window) { std::cerr<<"PID must own our visible game fixture\n"; return 2; }
     bool resize=wcscmp(argv[3],L"resize")==0;
@@ -63,19 +64,20 @@ int wmain(int argc,wchar_t** argv) {
     if(!resize && !soak && wcscmp(argv[3],L"close")!=0) return 2;
     Settings cfg; cfg.folder=std::filesystem::absolute(argv[2]); std::filesystem::create_directories(cfg.folder);
     SetEnvironmentVariableW(L"PLASTUMREC_CAPTURE_TEMP",cfg.folder.c_str());
-    cfg.seconds=soak?30:8; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=cfg.microphone=false;
-    cfg.replayMode=true; cfg.gameCapture=true; cfg.gameWindow=target.window;
+    cfg.seconds=soak?(windowCopy?10:30):8; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=cfg.microphone=false;
+    cfg.replayMode=true; cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.forceWindowCopy=windowCopy;
     Engine engine(cfg);
     try {
         if(soak) {
             RECT client{}; GetClientRect(target.window,&client);
             require(client.right==1920 && client.bottom==1080,"Soak fixture must run at native 1920x1080");
             engine.send(RECORD,cfg); waitUntil([] { return running.load(); },15000,"Replay soak did not start");
-            auto began=GetTickCount64(); SIZE_T minPrivate=SIZE_MAX,maxPrivate=0; DWORD minHandles=MAXDWORD,maxHandles=0;
-            for(unsigned elapsed=10;elapsed<=120;elapsed+=10) {
+            auto began=GetTickCount64(); SIZE_T minPrivate=SIZE_MAX,maxPrivate=0; DWORD minHandles=MAXDWORD,maxHandles=0,minGdi=MAXDWORD,maxGdi=0;
+            unsigned duration=windowCopy?30:120,step=windowCopy?5:10,saveEvery=windowCopy?10:30;
+            for(unsigned elapsed=step;elapsed<=duration;elapsed+=step) {
                 while(GetTickCount64()-began<elapsed*1000ull && running && !failed) Sleep(50);
-                require(running && !failed,"Replay capture stopped during the two-minute soak");
-                if(elapsed%30==0) {
+                require(running && !failed,"Replay capture stopped during the bounded soak");
+                if(elapsed%saveEvery==0) {
                     int expected=saves.load()+1; engine.send(SAVE);
                     waitUntil([expected] { return saves.load()==expected; },8000,"Periodic soak replay save failed");
                     require(!overlaps,"Periodic saved replay intervals overlap");
@@ -83,24 +85,27 @@ int wmain(int argc,wchar_t** argv) {
                 PROCESS_MEMORY_COUNTERS_EX memory{}; memory.cb=sizeof(memory);
                 require(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),sizeof(memory))!=FALSE,"Read soak memory counters");
                 DWORD handles=0; require(GetProcessHandleCount(GetCurrentProcess(),&handles)!=FALSE,"Read soak handle count");
-                if(elapsed>=30) { minPrivate=std::min(minPrivate,memory.PrivateUsage); maxPrivate=std::max(maxPrivate,memory.PrivateUsage); minHandles=std::min(minHandles,handles); maxHandles=std::max(maxHandles,handles); }
-                std::cout<<"SOAK elapsed="<<elapsed<<" privateBytes="<<memory.PrivateUsage<<" handles="<<handles<<" savedClips="<<saves<<std::endl;
+                DWORD gdi=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
+                if(elapsed>=saveEvery) { minPrivate=std::min(minPrivate,memory.PrivateUsage); maxPrivate=std::max(maxPrivate,memory.PrivateUsage); minHandles=std::min(minHandles,handles); maxHandles=std::max(maxHandles,handles); minGdi=std::min(minGdi,gdi); maxGdi=std::max(maxGdi,gdi); }
+                std::cout<<"SOAK elapsed="<<elapsed<<" privateBytes="<<memory.PrivateUsage<<" handles="<<handles<<" gdi="<<gdi<<" savedClips="<<saves<<std::endl;
             }
             engine.send(STOP); waitUntil([] { return !running.load(); },5000,"Replay soak did not stop");
-            require(saves==4 && savedTotal>100 && !overlaps,"Soak did not save four substantial unique replay clips");
+            require(saves==int(duration/saveEvery) && savedTotal>(windowCopy?20:100) && !overlaps,"Soak did not save substantial unique replay clips");
             require(maxPrivate-minPrivate<32ull*1024*1024,"Recorder private memory grew more than 32 MiB after warmup");
             require(maxHandles-minHandles<=16,"Recorder handles kept growing during the soak");
-            std::cout<<"PASS: 120-second native1080p60 replay soak; four unique clips, total="<<savedTotal<<" seconds; private-range="<<(maxPrivate-minPrivate)<<" bytes; handle-range="<<(maxHandles-minHandles)<<std::endl;
+            require(maxGdi-minGdi<=8,"Recorder GDI resources kept growing during the soak");
+            if(windowCopy) { unsigned helpers=0; helperModule(target.pid,helpers); require(helpers==0,"Window-copy soak loaded a game helper"); }
+            std::cout<<"PASS: "<<duration<<"-second native1080p60 replay soak; "<<saves<<" unique clips, total="<<savedTotal<<" seconds; private-range="<<(maxPrivate-minPrivate)<<" bytes; handle-range="<<(maxHandles-minHandles)<<"; gdi-range="<<(maxGdi-minGdi)<<std::endl;
             engine.send(-1); return 0;
         }
         engine.send(RECORD,cfg); waitUntil([] { return running.load(); },15000,"Replay did not start"); Sleep(3000);
         unsigned helpers=0; uintptr_t first=helperModule(target.pid,helpers);
-        require(first && helpers==1,"Expected exactly one loaded capture helper");
+        require(windowCopy?helpers==0:bool(first && helpers==1),"Wrong helper count for the selected capture backend");
         engine.send(STOP); waitUntil([] { return !running.load(); },5000,"First stop timed out");
         require(buffered && !failed,"Stop discarded the replay");
-        unsigned stoppedHelpers=0; require(helperModule(target.pid,stoppedHelpers)==first && stoppedHelpers==1,"Stop did not retain the dormant helper");
+        unsigned stoppedHelpers=0; require(helperModule(target.pid,stoppedHelpers)==first && stoppedHelpers==(windowCopy?0u:1u),"Stop changed the expected helper state");
         engine.send(RECORD,cfg); waitUntil([] { return running.load(); },15000,"Replay restart failed"); Sleep(3000);
-        unsigned restartedHelpers=0; require(helperModule(target.pid,restartedHelpers)==first && restartedHelpers==1,"Restart loaded a duplicate helper instead of reusing it");
+        unsigned restartedHelpers=0; require(helperModule(target.pid,restartedHelpers)==first && restartedHelpers==(windowCopy?0u:1u),"Restart changed the expected helper state");
         if(resize) {
             RECT bounds{}; GetWindowRect(target.window,&bounds);
             require(SetWindowPos(target.window,nullptr,bounds.left,bounds.top,bounds.right-bounds.left+160,bounds.bottom-bounds.top+90,SWP_NOACTIVATE|SWP_NOZORDER)!=FALSE,"Resize our fixture");
@@ -111,7 +116,7 @@ int wmain(int argc,wchar_t** argv) {
         require(savedSeconds>1.5 && !buffered,"Stopped replay duration is too short or was not consumed");
         unsigned clips=0; for(auto& entry:std::filesystem::directory_iterator(cfg.folder)) if(entry.path().extension()==L".mp4") { require(entry.file_size()>0,"Replay file was empty"); ++clips; }
         require(clips==1,"Lifecycle must produce exactly one requested replay file");
-        std::cout<<"PASS: stop/restart reused one helper; "<<(resize?"resize":"close")<<" stopped capture and preserved "<<savedSeconds<<" seconds for Save\n";
+        std::cout<<"PASS: stop/restart "<<(windowCopy?"used window copy without a helper":"reused one helper")<<"; "<<(resize?"resize":"close")<<" stopped capture and preserved "<<savedSeconds<<" seconds for Save\n";
         engine.send(-1); return 0;
     } catch(const std::exception& e) { std::cerr<<"Game lifecycle test: "<<e.what()<<std::endl; engine.send(-1); return 1; }
 }

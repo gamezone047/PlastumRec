@@ -1,6 +1,6 @@
 # PlastumRec
 
-Native Windows C++17 game recorder with a dark-gray interface, generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit. Version 2.0 captures a running DirectX 11 or DirectX 12 application directly, without the yellow desktop-capture border.
+Native Windows C++17 game recorder with a dark-gray interface, generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit. Captures the selected running DirectX 11 or DirectX 12 application without a yellow capture border.
 
 ## Download
 
@@ -52,7 +52,9 @@ High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and
 
 Direct game capture copies frames from the selected application's DirectX presentation path into a fixed set of shared GPU textures. The recorder scales and encodes those frames separately. When all capture textures are busy, the helper skips a frame rather than waiting for the recorder. This path does not create a Windows Graphics Capture session and does not request the yellow monitor-edge indicator. It also excludes other desktop windows from the video. The small red rec indicator remains visible during capture.
 
-The capture helper supports 64-bit DirectX 11 and DirectX 12 SDR applications using 8-bit RGBA/BGRA swap chains. DirectX 12 frames are transferred through Windows' D3D11-on-12 interoperability API. Applications that reject capture helpers or use other rendering APIs are not supported by this version. Unsupported capture reports an error instead of recording the desktop.
+The capture helper supports 64-bit DirectX 11 and DirectX 12 SDR applications using 8-bit RGBA/BGRA swap chains. DirectX 12 frames are transferred through Windows' D3D11-on-12 interoperability API. If the helper cannot start, the app automatically tries Windows' `PrintWindow` client-image copy for the exact same selected window and process. This compatibility path also avoids the yellow border and never switches to desktop capture. A successful compatibility choice is remembered for that running window during the recorder session, so Stop/Start does not repeat the failed helper startup.
+
+Window copying runs on a separate worker with three reusable image buffers. A slow or unresponsive application cannot indefinitely block the recorder's Stop command. Capture stops if image delivery hangs, preserving any completed replay. A minimized game may pause image delivery. Compatibility depends on the application's rendering behavior; some games return black or stale images or do not support window copying. It uses CPU image transfer before GPU scaling/encoding, so its maximum fresh-image rate may be below the selected output FPS. The native 1440p WoW probe delivered about 48 different images per second on the tested system; this is not a guarantee of 60 FPS or support for every game.
 
 The fixed encoder queue keeps memory independent of session length, and Stop drains completed output. A replay includes the latest completed frames. Game rendering, capture transfer, scaling, and encoding still share available hardware resources, so the selected FPS is a target, not a guarantee. A successful decode or a file reporting 60 FPS alone does not establish smooth motion; direct-capture validation must check the changing image contents as well.
 
@@ -63,7 +65,7 @@ Saved replay begins on a keyframe within the requested interval. It never exceed
 ## Limitations
 
 - Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
-- Direct game capture requires a 64-bit DirectX 11 or DirectX 12 application with an 8-bit RGBA/BGRA SDR swap chain. DirectX 9/10, OpenGL, Vulkan, 32-bit games, and protected capture surfaces are not supported. Games that prevent helper loading may be incompatible. The recorder uses the game's graphics adapter; multi-adapter systems still need validation.
+- The application selector supports 64-bit DirectX 11 and DirectX 12 applications. Direct capture requires an 8-bit RGBA/BGRA SDR swap chain; its window-copy fallback depends on the selected game's compatibility. DirectX 9/10, OpenGL, Vulkan, 32-bit games, and protected capture surfaces are not validated or supported. Direct capture uses the game's graphics adapter; window copying uses the adapter for its monitor. Multi-adapter systems still need validation.
 - HDR tone mapping, webcam video, region capture, and automatic Windows startup are not implemented.
 - A game closing, changing its capture surface, or losing its graphics device can interrupt capture. Locked desktops, protected content, and disconnected devices can also interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
 - MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
@@ -224,3 +226,26 @@ Repeatable direct-capture checks (development only):
 - The selected executable is saved in `plastumrec.ini` and restored when the app is reopened. Missing applications retain their default; duplicate windows require an explicit choice. Window handles and process IDs are never saved as a persistent default.
 - Selection is locked during capture. Refresh preserves the selected live window, and starting capture validates its process identity so a stale window cannot redirect recording to another application.
 - Saved paths use an ASCII encoding of UTF-8 so non-English folder names survive existing ANSI settings files. UI checks cover persisted defaults, restarted applications, unavailable targets, duplicate windows and selection locking. A two-application integration check verifies F9 targets the chosen window while the other has focus and produces a decodable MP4.
+
+### v2.0.2 changes and checks
+
+- Added automatic border-free window copying for the selected application when its direct-capture helper cannot start. Selection, saved defaults, audio settings, Record/Replay modes and the standalone EXE distribution remain the same.
+- Fixed helper startup for applications with filtered message loops. Memory-only startup diagnostics distinguish an absent helper from graphics initialization; an absent bootstrap falls back sooner.
+- Window copying uses a separate worker and three reusable image buffers. Stop waits at most 250 ms for that worker. A stalled worker retains its own resources safely; duplicate workers for that process are rejected until it finishes, and the total outstanding worker count is bounded.
+- A native 2560×1440 WoW window-copy probe returned 146 distinct nonblack images in 3.012 seconds (about 48 FPS), without a yellow border. WoW was subsequently closed, so final integrated recording tests used off-screen test applications. A two-hour gameplay session has not been repeated.
+- Off-screen DirectX 11/12 moving-counter recordings passed content checks while covered by another off-screen window. The compatibility path delivered 294 distinct images in 360 encoded DX11 frames and 358 in 359 DX12 frames; neither held one image for more than two encoded frames. No helper was loaded for forced compatibility tests.
+- Stop/Start, source closure and source resize passed for both compatibility fixtures; completed replays remained available to save. Blocked-call lifetime and shutdown bounds were reviewed in code; a synchronous API hang was not reproduced.
+- Automatic fallback was exercised with a DirectX 12 fixture whose 10-bit surface the direct helper rejects: the window-copy result contained 360 distinct images in 360 frames, and restarting capture reused that backend in 141 ms. Normal direct-capture regression checks produced 359 distinct images in 360 frames for both DirectX 11 and 12, with a maximum hold of two frames.
+- A 30-second native 1080p60 compatibility replay soak saved three non-overlapping clips totaling 28 seconds. After warm-up, private memory varied by 344,064 bytes, handle count by two, and GDI object count stayed constant. All seven lifecycle/soak replay clips fully decoded; none of the three soak clips held one counter image for more than two encoded frames.
+- The release EXE's embedded artwork, icon, notices and helper passed its noninteractive self-check. It imports Windows system libraries only; updater metadata, version, digest and invalid-image checks passed.
+
+Silent development checks keep fixtures entirely outside the virtual desktop and do not activate them:
+
+```powershell
+.\scripts\build-game-tests.ps1
+.\scripts\test-game-capture.ps1 -WindowCopy -Quiet
+.\scripts\test-game-capture.ps1 -AutoFallback -Quiet -Renderer dx12
+.\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet
+.\scripts\test-game-lifecycle.ps1 -WindowCopy -Quiet -Renderer dx12 -SourceEnd soak
+.\scripts\test-filtered-startup.ps1 -Quiet
+```

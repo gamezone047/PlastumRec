@@ -16,7 +16,8 @@
 using Microsoft::WRL::ComPtr;
 namespace {
 UINT requestedWidth=640,requestedHeight=360;
-bool resized=false;
+bool resized=false,closeRequested=false;
+bool tenBit=false;
 void check(HRESULT hr,const char* operation) {
     if(FAILED(hr)) { char value[160]; sprintf_s(value,"%s (0x%08lX)",operation,(unsigned long)hr); throw std::runtime_error(value); }
 }
@@ -26,8 +27,8 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         requestedWidth=LOWORD(lp); requestedHeight=HIWORD(lp); resized=true; return 0;
     }
     if(message==WM_ERASEBKGND) return 1;
-    if(message==WM_CLOSE) { DestroyWindow(window); return 0; }
-    if(message==WM_DESTROY) { PostQuitMessage(0); return 0; }
+    if(message==WM_CLOSE) { closeRequested=true; return 0; }
+    if(message==WM_DESTROY) { closeRequested=true; PostQuitMessage(0); return 0; }
     return DefWindowProcW(window,message,wp,lp);
 }
 // The first 16 bits are directly readable from a captured frame. Bit i is the
@@ -63,7 +64,7 @@ public:
         ComPtr<IDXGIAdapter> adapter; check(dxgi->GetAdapter(&adapter),"DX11 adapter");
         ComPtr<IDXGIFactory2> factory; check(adapter->GetParent(IID_PPV_ARGS(&factory)),"DX11 factory");
         DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width=requestedWidth; desc.Height=requestedHeight;
-        desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.Format=tenBit?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount=2; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
         check(factory->CreateSwapChainForHwnd(device.Get(),window,&desc,nullptr,nullptr,&swap),"DX11 swap chain");
         factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER); makeTarget();
@@ -115,7 +116,7 @@ public:
         check(device->CreateCommandQueue(&qd,IID_PPV_ARGS(&queue)),"DX12 queue");
         ComPtr<IDXGIFactory2> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DX12 factory");
         DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width=requestedWidth; desc.Height=requestedHeight;
-        desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.Format=tenBit?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount=buffers; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
         ComPtr<IDXGISwapChain1> base; check(factory->CreateSwapChainForHwnd(queue.Get(),window,&desc,nullptr,nullptr,&base),"DX12 swap chain");
         check(base.As(&swap),"DX12 swap chain3"); factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER);
@@ -160,6 +161,12 @@ int wmain(int argc,wchar_t** argv) {
         bool dx12=argc>1 && _wcsicmp(argv[1],L"dx12")==0;
         int seconds=argc>2?std::clamp(_wtoi(argv[2]),1,3600):30;
         bool autoResize=argc>3 && _wcsicmp(argv[3],L"resize")==0;
+        bool filtered=argc>3 && _wcsicmp(argv[3],L"filtered")==0;
+        tenBit=argc>3 && _wcsicmp(argv[3],L"tenbit")==0;
+        wchar_t quietValue[8]{};
+        bool quiet=GetEnvironmentVariableW(L"PLASTUMREC_TEST_OFFSCREEN",quietValue,DWORD(std::size(quietValue))) && quietValue[0]==L'1';
+        int fixtureX=quiet?GetSystemMetrics(SM_XVIRTUALSCREEN)-10000:20;
+        int fixtureY=quiet?GetSystemMetrics(SM_YVIRTUALSCREEN)-10000:20;
         // Optional native dimensions: GameFixture dx12 30 fixed 1920 1080.
         if(argc>4) {
             if(argc!=6) throw std::runtime_error("Pass both fixture width and height");
@@ -172,20 +179,28 @@ int wmain(int argc,wchar_t** argv) {
         cls.lpszClassName=L"PlastumRecGameFixture"; cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
         if(!RegisterClassW(&cls)) throw std::runtime_error("Register fixture window");
         RECT rect{0,0,LONG(requestedWidth),LONG(requestedHeight)}; AdjustWindowRect(&rect,WS_OVERLAPPEDWINDOW,FALSE);
-        window=CreateWindowExW(WS_EX_NOACTIVATE,cls.lpszClassName,dx12?L"PlastumRec DX12 capture fixture":L"PlastumRec DX11 capture fixture",WS_OVERLAPPEDWINDOW,20,20,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,cls.hInstance,nullptr);
+        window=CreateWindowExW(WS_EX_NOACTIVATE|(quiet?WS_EX_TOOLWINDOW:0),cls.lpszClassName,dx12?L"PlastumRec DX12 capture fixture":L"PlastumRec DX11 capture fixture",WS_OVERLAPPEDWINDOW,fixtureX,fixtureY,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,cls.hInstance,nullptr);
         if(!window) throw std::runtime_error("Create fixture window");
+        if(quiet) {
+            SetWindowPos(window,nullptr,fixtureX,fixtureY,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
+            RECT location{}; GetWindowRect(window,&location);
+            if(location.right>=GetSystemMetrics(SM_XVIRTUALSCREEN) || location.bottom>=GetSystemMetrics(SM_YVIRTUALSCREEN))
+                throw std::runtime_error("Quiet fixture could not be placed outside the virtual desktop");
+        }
         std::unique_ptr<Renderer> renderer;
         if(dx12) renderer=std::make_unique<Dx12>(window); else renderer=std::make_unique<Dx11>(window);
         resized=false; ShowWindow(window,SW_SHOWNOACTIVATE);
         printf("READY pid=%lu hwnd=%llu renderer=%s width=%u height=%u bits=16 bitX=8 bitStep=18 bitWidth=16 bitY=8 bitHeight=80\n",GetCurrentProcessId(),(unsigned long long)(uintptr_t)window,dx12?"DX12":"DX11",requestedWidth,requestedHeight); fflush(stdout);
         LARGE_INTEGER frequency; QueryPerformanceFrequency(&frequency); int64_t start=now(),next=start;
         uint32_t frames=0; bool done=false,didResize=false;
-        while(!done && now()-start<int64_t(seconds)*frequency.QuadPart) {
-            MSG msg; while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) { if(msg.message==WM_QUIT) done=true; else { TranslateMessage(&msg); DispatchMessageW(&msg); } }
-            if(done) break;
+        while(!done && !closeRequested && now()-start<int64_t(seconds)*frequency.QuadPart) {
+            // Some games retrieve only selected queued messages. Sent messages
+            // still dispatch here, but a posted WM_NULL never enters this pump.
+            MSG msg; while(PeekMessageW(&msg,nullptr,filtered?WM_APP:0,filtered?WM_APP:0,PM_REMOVE)) { if(msg.message==WM_QUIT) done=true; else { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+            if(done || closeRequested) break;
             if(autoResize && !didResize && now()-start>=2*frequency.QuadPart) {
                 RECT size{0,0,800,450}; AdjustWindowRect(&size,WS_OVERLAPPEDWINDOW,FALSE);
-                SetWindowPos(window,nullptr,60,60,size.right-size.left,size.bottom-size.top,SWP_NOACTIVATE|SWP_NOZORDER); didResize=true;
+                SetWindowPos(window,nullptr,quiet?fixtureX:60,quiet?fixtureY:60,size.right-size.left,size.bottom-size.top,SWP_NOACTIVATE|SWP_NOZORDER); didResize=true;
             }
             if(resized) { renderer->resize(requestedWidth,requestedHeight); resized=false; printf("RESIZED width=%u height=%u\n",requestedWidth,requestedHeight); fflush(stdout); }
             if(now()<next) { Sleep(1); continue; }

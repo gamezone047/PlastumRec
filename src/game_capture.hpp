@@ -17,6 +17,39 @@ namespace gamecapture {
 class SourceEnded : public std::runtime_error {
 public: explicit SourceEnded(const char* message):std::runtime_error(message) {}
 };
+struct StartupDiagnostics {
+    LONG stage=startupNotStarted;
+    LONG presentCalls=0,targetPresentCalls=0,directQueueCalls=0,targetQueueCalls=0,error=0;
+    std::string text() const {
+        return "stage="+std::to_string(stage)+"; present="+std::to_string(presentCalls)+
+            "; target-present="+std::to_string(targetPresentCalls)+"; direct-queue="+std::to_string(directQueueCalls)+
+            "; target-queue="+std::to_string(targetQueueCalls)+"; error="+std::to_string(uint32_t(error));
+    }
+};
+inline StartupDiagnostics readStartupDiagnostics(const Shared& info) {
+    // These naturally aligned 32-bit volatile reads are atomic on our x64
+    // target and also work with read-only diagnostic mappings. The snapshot
+    // may span adjacent frames; it is not used to synchronize capture.
+    return {info.startupStage,info.presentCalls,info.targetPresentCalls,info.directQueueCalls,info.targetQueueCalls,info.error};
+}
+inline std::string startupTimeoutMessage(const StartupDiagnostics& d) {
+    if(d.stage==startupNotStarted)
+        return "The game did not start its capture helper. Keep the game open and try again. It may not allow direct capture.";
+    if(d.stage<startupHooksReady)
+        return "The game's capture helper did not finish starting. Restart the game and try again.";
+    if(!d.presentCalls)
+        return "The capture helper started, but no DirectX frames reached it. Bring the game to the foreground and try again.";
+    if(!d.targetPresentCalls)
+        return "The helper received frames from another game window, but not the selected one. Refresh Application and choose the active game window.";
+    if(d.stage==startupWaitingForQueue && !d.targetQueueCalls)
+        return "The game is presenting DirectX 12 frames, but its graphics queue is not available for capture.";
+    return "The helper received game frames, but could not prepare them for capture. Restart the game and try again.";
+}
+class StartupError : public std::runtime_error {
+public:
+    const StartupDiagnostics diagnostics;
+    explicit StartupError(StartupDiagnostics value):std::runtime_error(startupTimeoutMessage(value)),diagnostics(value) {}
+};
 // Persist executablePath as the application's default, never a PID or HWND.
 // The remaining fields identify one live instance for this recorder session.
 struct Target {
@@ -281,20 +314,28 @@ class Capture {
         // loaded. Its InitOnce is a no-op for a running worker, but can retry a
         // previous worker-creation failure without loading a second helper.
         const auto loadPath=loadedPath.empty()?helperFile:std::filesystem::path(loadedPath);
-        // A thread-specific Windows hook asks the Windows loader to attach the
-        // helper. No remote allocation, memory write or remote thread is needed.
-        // DllMain is side-effect-free; only the target's callback starts capture.
+        // DllMain is side-effect-free; loading this local copy only resolves
+        // the embedded helper's message-hook startup export.
         helperModule=LoadLibraryExW(loadPath.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
         if(!helperModule) throw std::runtime_error(detail::failure("Cannot load the game capture helper"));
+        // The normal application path uses a thread-specific Windows hook,
+        // without remote allocation, memory writes or remote threads.
         auto procedure=reinterpret_cast<HOOKPROC>(GetProcAddress(helperModule,"PlastumRecCaptureHook"));
         if(!procedure) throw std::runtime_error("The game capture helper entry point is missing.");
         DWORD currentPid=0;
         DWORD thread=GetWindowThreadProcessId(target,&currentPid);
         if(!thread || currentPid!=pid || WaitForSingleObject(process.value,0)!=WAIT_TIMEOUT)
             throw std::runtime_error("The selected game closed before capture started.");
-        bootstrap=SetWindowsHookExW(WH_GETMESSAGE,procedure,helperModule,thread);
+        // Some games retrieve only selected queued message ranges. A posted
+        // WM_NULL may never be retrieved, so bootstrap with a bounded sent
+        // message, dispatched even by a filtered PeekMessage loop.
+        bootstrap=SetWindowsHookExW(WH_CALLWNDPROC,procedure,helperModule,thread);
         if(!bootstrap) throw std::runtime_error(detail::failure("The game did not allow its capture helper to start"));
-        PostMessageW(target,WM_NULL,0,0);
+        DWORD_PTR response=0; SetLastError(ERROR_SUCCESS);
+        if(!SendMessageTimeoutW(target,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,2000,&response)) {
+            DWORD code=GetLastError();
+            throw std::runtime_error(detail::failure("The selected game did not respond to capture startup; bring it to the foreground and try again",code?code:ERROR_TIMEOUT));
+        }
 
     }
     void initialize(int fps,DWORD expectedPid,uint64_t expectedStarted) {
@@ -329,7 +370,8 @@ class Capture {
         info->window=uint64_t(uintptr_t(target)); info->fps=uint32_t(std::clamp(fps,1,120));
         InterlockedExchange64(&info->heartbeat,LONG64(GetTickCount64()));
         loadHelper();
-        const auto until=GetTickCount64()+10000;
+        const auto startedAt=GetTickCount64();
+        const auto until=startedAt+10000;
         for(;;) {
             InterlockedExchange64(&info->heartbeat,LONG64(GetTickCount64()));
             LONG status=read(&info->status);
@@ -337,7 +379,12 @@ class Capture {
             if(WaitForSingleObject(process.value,0)!=WAIT_TIMEOUT || !IsWindow(target)) throw std::runtime_error("The game closed before capture started.");
             if(status==unsupported) throw std::runtime_error("This game's rendering format is not supported. Use an SDR DirectX 11 or DirectX 12 game.");
             if(status==failed || status==stopped) throw std::runtime_error(detail::failure("The game's capture helper could not start",DWORD(read(&info->error))));
-            if(GetTickCount64()>=until) throw std::runtime_error("No supported DirectX frames arrived from this game. Bring the game to the foreground and try again.");
+            // A delivered synchronous bootstrap publishes its first stage
+            // immediately; an existing worker polls within 250 ms. Only shorten
+            // a completely absent bootstrap, not actual graphics initialization.
+            if(GetTickCount64()>=until ||
+               (GetTickCount64()-startedAt>=1500 && read(&info->startupStage)==0))
+                throw StartupError(readStartupDiagnostics(*info));
             Sleep(10);
         }
         if(bootstrap) { UnhookWindowsHookEx(bootstrap); bootstrap=nullptr; }

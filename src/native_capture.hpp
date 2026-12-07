@@ -1,6 +1,8 @@
 #pragma once
 #include "settings.hpp"
 #include "game_capture.hpp"
+#include "window_copy.hpp"
+#include <mutex>
 #include <wrl/client.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -146,9 +148,23 @@ public:
 
 #include "gpu_cursor.hpp"
 
-// Primary-display capture through DXGI, without a Windows capture-border session.
+// Selected-application capture; DXGI desktop capture is diagnostic-only.
 class Desktop {
     std::unique_ptr<gamecapture::Capture> game;
+    std::unique_ptr<windowcopy::Capture> windowCopy;
+    HWND sourceWindow=nullptr;
+    struct CompatibilityTarget { HWND window; DWORD pid; uint64_t started; };
+    static bool compatibilityTarget(HWND window,DWORD pid,uint64_t started,bool remember=false) {
+        static std::mutex mutex;
+        static std::vector<CompatibilityTarget> targets;
+        std::lock_guard<std::mutex> lock(mutex);
+        for(auto& target:targets) if(target.window==window && target.pid==pid && target.started==started) return true;
+        if(remember) {
+            if(targets.size()>=32) targets.erase(targets.begin());
+            targets.push_back({window,pid,started});
+        }
+        return false;
+    }
     ComPtr<IDXGIOutputDuplication> duplication;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> raw, cursor;
@@ -180,7 +196,27 @@ public:
         if(cfg.gameCapture) {
             if(!cfg.gameWindow && (cfg.gamePid || cfg.gameProcessStarted))
                 throw std::runtime_error("The selected game window is no longer available. Refresh the Application list and select it again.");
-            game=std::make_unique<gamecapture::Capture>(cfg.gameWindow?cfg.gameWindow:gamecapture::selectTarget(),cfg.fps,cfg.gamePid,cfg.gameProcessStarted);
+            sourceWindow=cfg.gameWindow?cfg.gameWindow:gamecapture::selectTarget();
+            DWORD sourcePid=0; GetWindowThreadProcessId(sourceWindow,&sourcePid);
+            uint64_t sourceStarted=0; std::wstring sourcePath;
+            if(!sourcePid || sourcePid==GetCurrentProcessId() ||
+               !gamecapture::detail::processIdentity(sourcePid,sourcePath,sourceStarted) ||
+               (cfg.gamePid && sourcePid!=cfg.gamePid) ||
+               (cfg.gameProcessStarted && sourceStarted!=cfg.gameProcessStarted))
+                throw std::runtime_error("The selected application changed before capture started. Refresh the Application list and select it again.");
+            if(!cfg.forceWindowCopy && !compatibilityTarget(sourceWindow,sourcePid,sourceStarted)) {
+                try { game=std::make_unique<gamecapture::Capture>(sourceWindow,cfg.fps,sourcePid,sourceStarted); }
+                catch(const std::runtime_error&) {
+                    // This fallback still captures only the exact selected client.
+                    // It does not create a Windows Graphics Capture session.
+                }
+            }
+            if(!game) {
+                windowCopy=std::make_unique<windowcopy::Capture>(sourceWindow,sourcePid,sourceStarted,cfg.fps);
+                compatibilityTarget(sourceWindow,sourcePid,sourceStarted,true);
+            }
+        }
+        if(game) {
             LUID wanted=game->adapter();
             for(UINT i=0;;++i) {
                 ComPtr<IDXGIAdapter1> candidate; HRESULT hr=factory->EnumAdapters1(i,&candidate);
@@ -190,10 +226,10 @@ public:
             }
             if(!adapter) throw std::runtime_error("The game's graphics adapter is unavailable.");
             sourceW=game->width(); sourceH=game->height(); sourceFormat=DXGI_FORMAT(game->format());
-            POINT origin{}; ClientToScreen(game->window(),&origin);
+            POINT origin{}; ClientToScreen(sourceWindow,&origin);
             desktop={origin.x,origin.y,origin.x+LONG(sourceW),origin.y+LONG(sourceH)};
         } else {
-            HMONITOR primary=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
+            HMONITOR primary=sourceWindow?MonitorFromWindow(sourceWindow,MONITOR_DEFAULTTONEAREST):MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
             for(UINT ai=0; !out; ++ai) {
                 ComPtr<IDXGIAdapter1> candidate;
                 HRESULT hr=factory->EnumAdapters1(ai,&candidate); if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics adapter");
@@ -206,9 +242,14 @@ public:
             }
             if(!out) throw std::runtime_error("The primary display is unavailable.");
             desktop=od.DesktopCoordinates;
+            if(windowCopy) {
+                sourceW=windowCopy->width(); sourceH=windowCopy->height();
+                POINT origin{}; ClientToScreen(sourceWindow,&origin);
+                desktop={origin.x,origin.y,origin.x+LONG(sourceW),origin.y+LONG(sourceH)};
+            }
         }
         check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create capture device");
-        if(!game) {
+        if(!game && !windowCopy) {
             ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
             check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
             DXGI_OUTDUPL_DESC description{}; duplication->GetDesc(&description);
@@ -248,9 +289,10 @@ public:
     }
     ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
     bool fresh() const { return freshFrame; }
-    void heartbeat() { if(game) game->heartbeat(); }
-    std::wstring sourceName() const { if(!game) return L""; wchar_t title[128]{}; GetWindowTextW(game->window(),title,128); return title; }
+    void heartbeat() { if(game) game->heartbeat(); else if(windowCopy) windowCopy->heartbeat(); }
+    std::wstring sourceName() const { if(!sourceWindow) return L""; wchar_t title[128]{}; GetWindowTextW(sourceWindow,title,128); return title; }
 #ifdef PLASTUMREC_TEST_PATTERN
+    bool testWindowCopy() const { return bool(windowCopy); }
     uint64_t testFreshFrames() const { return freshFrames; }
     RECT testBounds() const { return desktop; }
     void testFrame(unsigned index) {
@@ -270,10 +312,10 @@ public:
 #ifdef PLASTUMREC_TEST_PATTERN
         if(!synthetic) {
 #endif
-        if(game) {
-            freshFrame=game->copy(device.Get(),context.Get(),raw.Get());
+        if(game || windowCopy) {
+            freshFrame=game?game->copy(device.Get(),context.Get(),raw.Get()):windowCopy->copy(context.Get(),raw.Get());
             if(freshFrame) haveFrame=true;
-            POINT origin{}; ClientToScreen(game->window(),&origin);
+            POINT origin{}; ClientToScreen(sourceWindow,&origin);
             desktop={origin.x,origin.y,origin.x+LONG(sourceWidth),origin.y+LONG(sourceHeight)};
         } else {
         // Keep ownership between captures: releasing early makes DXGI copy every
@@ -297,7 +339,7 @@ public:
         profileAcquired=clockTime();
 #endif
         CURSORINFO ci{sizeof(ci)};
-        bool showCursor=(!game || GetForegroundWindow()==game->window()) && GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
+        bool showCursor=(!sourceWindow || GetForegroundWindow()==sourceWindow) && GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
 #ifdef PLASTUMREC_TEST_PATTERN
         if(synthetic) showCursor=false;
 #endif
@@ -719,6 +761,10 @@ public:
     }
     ~Pipeline() { if(multimediaTask) AvRevertMmThreadCharacteristics(multimediaTask); if(timing) timeEndPeriod(1); }
     std::wstring sourceName() const { return desktop->sourceName(); }
+#ifdef PLASTUMREC_TEST_PATTERN
+    uint64_t testFreshFrames() const { return desktop->testFreshFrames(); }
+    bool testWindowCopy() const { return desktop->testWindowCopy(); }
+#endif
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
     void keyframe() { force=true; }
     int64_t waitTime() const {

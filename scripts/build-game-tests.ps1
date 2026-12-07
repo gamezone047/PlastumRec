@@ -1,4 +1,5 @@
-param([string]$OutputDirectory = 'G:\Codex\Temp\plastumrec-game-tests', [switch]$FixtureOnly, [switch]$SkipFixture)
+param([string]$OutputDirectory = 'G:\Codex\Temp\plastumrec-game-tests', [switch]$FixtureOnly, [switch]$SkipFixture,
+      [switch]$ReuseHelper)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -24,7 +25,7 @@ if errorlevel 1 exit /b 1
 "@
 }
 if (!$FixtureOnly) {
-    & (Join-Path $PSScriptRoot 'build-game-hook.ps1')
+    if (!$ReuseHelper) { & (Join-Path $PSScriptRoot 'build-game-hook.ps1') }
     $hook = Join-Path $root 'build\PlastumRecCapture.dll'
     if (!(Test-Path -LiteralPath $hook)) { throw 'Build PlastumRecCapture.dll first, or pass -FixtureOnly.' }
     $resource = Join-Path $OutputDirectory 'game-hook-test.rc'

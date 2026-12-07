@@ -16,6 +16,7 @@ namespace {
 SRWLOCK captureLock=SRWLOCK_INIT, queueLock=SRWLOCK_INIT;
 Shared* shared=nullptr;
 std::atomic<bool> enabled{false};
+std::atomic<bool> observingStartup{false};
 std::atomic<uint64_t> targetWindow{0};
 thread_local unsigned presenting=0;
 thread_local bool presentingTarget=false;
@@ -71,7 +72,7 @@ bool initialize(IDXGISwapChain* swap) {
             if(SUCCEEDED(candidate->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get()==device12.Get()) { queue=candidate; break; }
         }
         ReleaseSRWLockShared(&queueLock);
-        if(!queue) return false;
+        if(!queue) { InterlockedExchange(&shared->startupStage,startupWaitingForQueue); return false; }
         IUnknown* queuePtr=queue.Get();
         hr=D3D11On12CreateDevice(device12.Get(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,&queuePtr,1,0,&next.device,&next.context,nullptr);
         if(FAILED(hr)) { error(hr); return false; }
@@ -109,12 +110,18 @@ bool initialize(IDXGISwapChain* swap) {
         shared->slots[i].handle=uint64_t(uintptr_t(state->slots[i].handle));
         InterlockedExchange64(&shared->slots[i].sequence,0); InterlockedExchange64(&shared->slots[i].qpc,0);
     }
-    InterlockedIncrement(&shared->generation); InterlockedExchange(&shared->status,capturing);
+    InterlockedIncrement(&shared->generation); InterlockedExchange(&shared->startupStage,startupCapturing); InterlockedExchange(&shared->status,capturing); observingStartup=false;
     return true;
 }
 void capture(IDXGISwapChain* swap,UINT flags) {
     if(!enabled || presenting || (flags&DXGI_PRESENT_TEST) || !TryAcquireSRWLockExclusive(&captureLock)) return;
     if(!shared || shared->stop || shared->status==failed || shared->status==unsupported || GetTickCount64()-uint64_t(shared->heartbeat)>5000) { ReleaseSRWLockExclusive(&captureLock); return; }
+    if(observingStartup) {
+        InterlockedIncrement(&shared->presentCalls);
+        DXGI_SWAP_CHAIN_DESC presented{};
+        if(SUCCEEDED(swap->GetDesc(&presented)) && uint64_t(uintptr_t(presented.OutputWindow))==shared->window)
+            InterlockedIncrement(&shared->targetPresentCalls);
+    }
     if(state->swap && state->swap!=swap) {
         DXGI_SWAP_CHAIN_DESC desc{};
         if(SUCCEEDED(swap->GetDesc(&desc)) && uint64_t(uintptr_t(desc.OutputWindow))==shared->window) *state=CaptureState{};
@@ -190,7 +197,17 @@ HRESULT STDMETHODCALLTYPE onResize1(IDXGISwapChain3* swap,UINT count,UINT w,UINT
 void STDMETHODCALLTYPE onExecute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList*const* lists) {
     // DXGI submits its presentation work on the swap chain's actual queue.
     // Observe that queue instead of guessing among the game's compute queues.
-    if(presentingTarget && presenting && enabled && queue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT && TryAcquireSRWLockExclusive(&queueLock)) {
+    bool targeted=presentingTarget && presenting && enabled;
+    bool observe=observingStartup;
+    bool direct=(targeted || observe) && queue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if(observe && direct && TryAcquireSRWLockShared(&captureLock)) {
+        if(shared) {
+            InterlockedIncrement(&shared->directQueueCalls);
+            if(presentingTarget && presenting) InterlockedIncrement(&shared->targetQueueCalls);
+        }
+        ReleaseSRWLockShared(&captureLock);
+    }
+    if(targeted && direct && TryAcquireSRWLockExclusive(&queueLock)) {
         bool known=false; for(auto& q:*queues) if(q.Get()==queue) known=true;
         if(!known) for(auto& q:*queues) if(!q) { q=queue; break; }
         ReleaseSRWLockExclusive(&queueLock);
@@ -234,11 +251,17 @@ bool installHooks() {
     return ok;
 }
 DWORD WINAPI worker(void*) {
+    wchar_t name[80]; mappingName(name,GetCurrentProcessId());
+    HANDLE initial=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,name);
+    if(initial) {
+        auto info=static_cast<Shared*>(MapViewOfFile(initial,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared)));
+        if(info) { if(info->version==protocolVersion) InterlockedExchange(&info->startupStage,startupWorkerStarted); UnmapViewOfFile(info); }
+        CloseHandle(initial);
+    }
     state=new(std::nothrow) CaptureState;
     queues=new(std::nothrow) std::array<ComPtr<ID3D12CommandQueue>,8>;
     if(!state || !queues) { delete state; delete queues; state=nullptr; queues=nullptr; return 1; }
     bool installed=installHooks();
-    wchar_t name[80]; mappingName(name,GetCurrentProcessId());
     for(;;) {
         HANDLE mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,name);
         if(!mapping) { Sleep(250); continue; }
@@ -248,11 +271,11 @@ DWORD WINAPI worker(void*) {
             if(info) UnmapViewOfFile(info); CloseHandle(mapping); Sleep(250); continue;
         }
         AcquireSRWLockExclusive(&captureLock); shared=info; targetWindow=info->window; ReleaseSRWLockExclusive(&captureLock);
-        if(installed && MH_EnableHook(MH_ALL_HOOKS)==MH_OK) enabled=true;
+        if(installed && MH_EnableHook(MH_ALL_HOOKS)==MH_OK) { InterlockedExchange(&info->startupStage,startupHooksReady); observingStartup=true; enabled=true; }
         else { error(E_FAIL); }
         HANDLE owner=OpenProcess(SYNCHRONIZE,FALSE,info->ownerPid);
         while(owner && !info->stop && GetTickCount64()-uint64_t(info->heartbeat)<=5000 && WaitForSingleObject(owner,100)==WAIT_TIMEOUT) {}
-        enabled=false; targetWindow=0; if(installed) MH_DisableHook(MH_ALL_HOOKS);
+        enabled=false; observingStartup=false; targetWindow=0; if(installed) MH_DisableHook(MH_ALL_HOOKS);
         AcquireSRWLockExclusive(&captureLock); *state=CaptureState{}; shared=nullptr; ReleaseSRWLockExclusive(&captureLock);
         AcquireSRWLockExclusive(&queueLock); for(auto& q:*queues) q.Reset(); ReleaseSRWLockExclusive(&queueLock);
         InterlockedExchange(&info->status,stopped); if(owner) CloseHandle(owner);
@@ -269,15 +292,19 @@ namespace {
 INIT_ONCE started=INIT_ONCE_STATIC_INIT;
 BOOL CALLBACK startWorker(PINIT_ONCE,void*,void**) {
     wchar_t name[80]; mappingName(name,GetCurrentProcessId());
-    HANDLE mapping=OpenFileMappingW(FILE_MAP_READ,FALSE,name);
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,name);
     if(!mapping) return FALSE;
-    auto info=static_cast<const Shared*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,sizeof(Shared)));
+    auto info=static_cast<Shared*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared)));
     DWORD pid=0,targetThread=info?GetWindowThreadProcessId(HWND(uintptr_t(info->window)),&pid):0;
     bool valid=info && info->version==protocolVersion && !info->stop &&
         pid==GetCurrentProcessId() && targetThread==GetCurrentThreadId() &&
         info->ownerPid && GetTickCount64()-uint64_t(info->heartbeat)<=5000;
+    HANDLE owner=valid?OpenProcess(SYNCHRONIZE,FALSE,info->ownerPid):nullptr;
+    valid=valid && owner && WaitForSingleObject(owner,0)==WAIT_TIMEOUT;
+    if(owner) CloseHandle(owner);
+    if(valid) InterlockedExchange(&info->startupStage,startupBootstrapEntered);
     if(info) UnmapViewOfFile(info); CloseHandle(mapping);
-    if(!valid) return FALSE;
+    if(!valid) { SetLastError(ERROR_INVALID_DATA); return FALSE; }
     HMODULE self=nullptr;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&startWorker),&self)) return FALSE;

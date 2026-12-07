@@ -1,6 +1,7 @@
 #define PLASTUMREC_TEST_PATTERN
 #include "../src/native_capture.hpp"
 #include <cstdio>
+#include <cerrno>
 
 namespace {
 struct Target { DWORD pid=0; HWND window=nullptr; };
@@ -17,6 +18,87 @@ struct ProducerMetrics {
     // Naturally aligned 64-bit reads are atomic on this x64-only test target.
     LONG64 frames() const { return shared->frames; }
 };
+std::string utf8(const std::wstring& text) {
+    int size=WideCharToMultiByte(CP_UTF8,0,text.data(),int(text.size()),nullptr,0,nullptr,nullptr);
+    std::string result(size,'\0');
+    if(size) WideCharToMultiByte(CP_UTF8,0,text.data(),int(text.size()),result.data(),size,nullptr,nullptr);
+    return result;
+}
+int recordApplication(const wchar_t* pidText,const wchar_t* outputPath,const wchar_t* temporaryDirectory) {
+    bool com=false,mf=false;
+    try {
+        wchar_t* end=nullptr; errno=0; unsigned long parsed=wcstoul(pidText,&end,10);
+        if(!*pidText || *pidText==L'-' || !end || *end || errno==ERANGE || !parsed)
+            throw std::runtime_error("Recording diagnostic requires an explicit positive application PID");
+        std::filesystem::path temporary(temporaryDirectory),output(outputPath);
+        if(!temporary.is_absolute() || !output.is_absolute() || output.extension()!=L".mp4")
+            throw std::runtime_error("Recording diagnostic requires absolute temporary/output paths and an MP4 filename");
+        if(std::filesystem::exists(output)) throw std::runtime_error("Recording diagnostic will not overwrite an existing clip");
+        std::filesystem::create_directories(temporary); std::filesystem::create_directories(output.parent_path());
+        if(!SetEnvironmentVariableW(L"PLASTUMREC_CAPTURE_TEMP",temporary.c_str())) throw std::runtime_error("Cannot set diagnostic helper directory");
+        std::vector<gamecapture::Target> matches;
+        for(auto& candidate:gamecapture::listTargets()) if(candidate.pid==DWORD(parsed)) matches.push_back(candidate);
+        if(matches.size()!=1 || !gamecapture::validateTarget(matches.front())) throw std::runtime_error("Explicit PID must own one eligible, unchanged application window");
+        const auto& target=matches.front();
+        native::check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"Initialize recording diagnostic COM"); com=true;
+        native::check(MFStartup(MF_VERSION),"Initialize recording diagnostic media"); mf=true; SetProcessDPIAware();
+        Settings cfg; cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.gamePid=target.pid; cfg.gameProcessStarted=target.processStarted;
+        cfg.fps=60; cfg.resolution=2; cfg.encoder=0; cfg.systemAudio=cfg.microphone=false;
+        printf("Application recording: PID=%lu; title=%s; executable=%s; duration=8s; audio=off\n",target.pid,utf8(target.title).c_str(),utf8(target.executablePath).c_str()); fflush(stdout);
+        {
+            unsigned count=0; std::unique_ptr<native::Mp4> file;
+            native::Pipeline pipeline(cfg,[&](native::Packet packet) { if(file) { file->put(packet); ++count; } });
+            file=std::make_unique<native::Mp4>(output,pipeline.width(),pipeline.height(),cfg.fps,false);
+            auto until=native::clockTime()+8*native::second;
+            while(native::clockTime()<until) { pipeline.tick(); Sleep(1); }
+            pipeline.finish(); file->finish();
+            printf("Captured %u frames; fresh %llu; output %ux%u; backend=%s; encoder=%s; rate=%s\n",count,pipeline.testFreshFrames(),pipeline.width(),pipeline.height(),pipeline.testWindowCopy()?"window copy":"DirectX helper",utf8(pipeline.encoderName).c_str(),utf8(pipeline.frameRate()).c_str());
+            if(count<120 || pipeline.testFreshFrames()<30) throw std::runtime_error("Application recording produced too few frames");
+            printf("Application recording diagnostic passed: requested window captured without input or focus changes\n");
+        }
+        MFShutdown(); CoUninitialize(); return 0;
+    } catch(const std::exception& error) {
+        fprintf(stderr,"Application recording diagnostic: %s\n",error.what()); if(mf) MFShutdown(); if(com) CoUninitialize(); return 1;
+    }
+}
+int probeApplication(const wchar_t* pidText,const wchar_t* temporaryDirectory) {
+    try {
+        wchar_t* end=nullptr; errno=0; unsigned long parsed=wcstoul(pidText,&end,10);
+        if(!*pidText || *pidText==L'-' || !end || *end || errno==ERANGE || !parsed)
+            throw std::runtime_error("Probe requires an explicit positive application PID");
+        std::filesystem::path temporary(temporaryDirectory);
+        if(temporary.empty() || !temporary.is_absolute())
+            throw std::runtime_error("Probe requires an absolute temporary directory");
+        if(!SetEnvironmentVariableW(L"PLASTUMREC_CAPTURE_TEMP",temporary.c_str()))
+            throw std::runtime_error("Cannot set the probe's temporary helper directory");
+        std::vector<gamecapture::Target> matches;
+        for(auto& candidate:gamecapture::listTargets()) if(candidate.pid==DWORD(parsed)) matches.push_back(candidate);
+        if(matches.empty()) throw std::runtime_error("The explicit PID has no eligible DirectX application window");
+        if(matches.size()!=1) throw std::runtime_error("The explicit PID has multiple eligible windows; the probe will not guess");
+        const auto& target=matches.front();
+        if(!gamecapture::validateTarget(target)) throw std::runtime_error("The selected application changed before the probe began");
+        printf("Application probe: PID=%lu; title=%s; executable=%s\n",target.pid,utf8(target.title).c_str(),utf8(target.executablePath).c_str());
+        fflush(stdout);
+        // Explicit diagnostics mode only: no focus/input changes, encoder,
+        // microphone, desktop capture, covering window or output video.
+        gamecapture::Capture capture(target.window,60,target.pid,target.processStarted);
+        ProducerMetrics producer(target.pid);
+        auto until=GetTickCount64()+2000;
+        while(producer.frames()==0 && GetTickCount64()<until) { capture.heartbeat(); Sleep(10); }
+        auto diagnostics=gamecapture::readStartupDiagnostics(*producer.shared);
+        printf("Capture API=DirectX shared texture; dimensions=%ux%u; DXGI-format=%u; published-frames=%lld\n",
+            capture.width(),capture.height(),capture.format(),producer.frames());
+        printf("Startup diagnostics: %s\n",diagnostics.text().c_str());
+        if(producer.frames()<=0) throw std::runtime_error("The helper initialized but published no game frames within two seconds");
+        printf("Application startup probe passed: selected process published game frames\n");
+        return 0;
+    } catch(const gamecapture::StartupError& error) {
+        fprintf(stderr,"Application startup probe: %s\nStartup diagnostics: %s\n",error.what(),error.diagnostics.text().c_str());
+        return 1;
+    } catch(const std::exception& error) {
+        fprintf(stderr,"Application startup probe: %s\n",error.what()); return 1;
+    }
+}
 BOOL CALLBACK findFixture(HWND window,LPARAM data) {
     auto& target=*reinterpret_cast<Target*>(data); DWORD pid=0; GetWindowThreadProcessId(window,&pid);
     if(pid!=target.pid || !IsWindowVisible(window)) return TRUE;
@@ -46,7 +128,12 @@ struct Occluder {
 };
 }
 int wmain(int argc,wchar_t** argv) {
-    if(argc!=3) { fprintf(stderr,"Usage: GameCaptureTest fixture-pid output.mp4\n"); return 2; }
+    if(argc==5 && wcscmp(argv[1],L"--record-application")==0) return recordApplication(argv[2],argv[3],argv[4]);
+    if(argc==4 && wcscmp(argv[1],L"--probe-application")==0) return probeApplication(argv[2],argv[3]);
+    bool windowCopy=argc==4 && wcscmp(argv[3],L"--window-copy")==0;
+    bool autoFallback=argc==4 && wcscmp(argv[3],L"--auto-fallback")==0;
+    bool expectedWindowCopy=windowCopy || autoFallback;
+    if(argc!=3 && !expectedWindowCopy) { fprintf(stderr,"Usage: GameCaptureTest fixture-pid output.mp4 [--window-copy|--auto-fallback]\n       GameCaptureTest --probe-application PID absolute-temp-directory\n       GameCaptureTest --record-application PID output.mp4 absolute-temp-directory\n"); return 2; }
     try {
         native::check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"Initialize test COM"); timeBeginPeriod(1); SetProcessDPIAware();
         auto temporary=std::filesystem::absolute(std::filesystem::path(argv[2])).parent_path().wstring();
@@ -57,16 +144,28 @@ int wmain(int argc,wchar_t** argv) {
         if(!target.pid || !target.window) throw std::runtime_error("The PID does not own a visible PlastumRec game fixture");
         RECT client{}; if(!GetClientRect(target.window,&client)) throw std::runtime_error("Cannot read fixture client size");
         Settings cfg; cfg.fps=60; cfg.resolution=0; cfg.encoder=1; cfg.systemAudio=false; cfg.microphone=false;
-        cfg.gameCapture=true; cfg.gameWindow=target.window;
+        cfg.gameCapture=true; cfg.gameWindow=target.window; cfg.forceWindowCopy=windowCopy;
+        auto noHelper=[&] {
+            for(auto& module:gamecapture::detail::modules(target.pid))
+                if(module.name==L"plastumreccapture.dll") throw std::runtime_error("Forced window copy loaded a capture helper");
+        };
         unsigned count=0;
         {
             native::Desktop desktop(cfg); native::NvEncoder encoder; encoder.init(desktop,cfg);
+            if(desktop.testWindowCopy()!=expectedWindowCopy) throw std::runtime_error("Unexpected capture backend");
+            if(windowCopy) noHelper();
+            if(autoFallback) {
+                bool attempted=false; for(auto& module:gamecapture::detail::modules(target.pid)) if(module.name==L"plastumreccapture.dll") attempted=true;
+                if(!attempted) throw std::runtime_error("Automatic fallback did not first attempt the direct helper");
+            }
             if(desktop.width!=(UINT(client.right)&~1u) || desktop.height!=(UINT(client.bottom)&~1u)) throw std::runtime_error("Capture output does not match the fixture's native client dimensions");
             native::Mp4 output(argv[2],desktop.width,desktop.height,cfg.fps,false);
-            ProducerMetrics producer(target.pid); LONG64 publishedBefore=producer.frames();
+            std::unique_ptr<ProducerMetrics> producer;
+            if(!expectedWindowCopy) producer=std::make_unique<ProducerMetrics>(target.pid);
+            LONG64 publishedBefore=producer?producer->frames():0;
             auto receive=[&](native::Packet packet) { output.put(packet); ++count; };
             // A desktop crop would record this solid magenta covering window.
-            // Direct swap-chain capture must retain the fixture counter instead.
+            // Both game-only backends must retain the fixture counter instead.
             Occluder cover(target.window);
             int64_t origin=native::clockTime(),last=-1;
             while(native::clockTime()-origin<6*native::second) {
@@ -77,10 +176,17 @@ int wmain(int argc,wchar_t** argv) {
                 if(slot>last && encoder.ready() && desktop.frame()) { encoder.encode(desktop,slot*native::second/cfg.fps,last<0 || slot%120==0); last=slot; }
                 Sleep(1);
             }
-            LONG64 publishedAfter=producer.frames(); encoder.drain(receive); output.finish();
+            LONG64 publishedAfter=producer?producer->frames():0; encoder.drain(receive); output.finish();
             printf("Captured %u frames; fresh %llu; output %ux%u; fixture fully occluded\n",count,desktop.testFreshFrames(),desktop.width,desktop.height);
-            printf("Producer publications during capture: %lld (before=%lld, after=%lld)\n",publishedAfter-publishedBefore,publishedBefore,publishedAfter);
+            if(producer) printf("Producer publications during capture: %lld (before=%lld, after=%lld)\n",publishedAfter-publishedBefore,publishedBefore,publishedAfter);
+            else if(windowCopy) { noHelper(); printf("Window-copy backend used without a game helper\n"); }
+            else printf("Automatic fallback used window copy after a direct-helper attempt\n");
             if(count<150) throw std::runtime_error("Too few encoded frames in six-second fixture capture");
+        }
+        if(autoFallback) {
+            auto began=GetTickCount64(); native::Desktop restarted(cfg);
+            if(!restarted.testWindowCopy()) throw std::runtime_error("Automatic fallback restart changed backend");
+            printf("Automatic compatibility restart initialized in %llu ms\n",GetTickCount64()-began);
         }
         timeEndPeriod(1); CoUninitialize(); return 0;
     } catch(const std::exception& e) { fprintf(stderr,"Game capture test: %s\n",e.what()); timeEndPeriod(1); CoUninitialize(); return 1; }

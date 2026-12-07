@@ -13,6 +13,7 @@ struct Settings {
     bool microphone=false, systemAudio=true, replayMode=false;
     // The UI enables game capture. Desktop mode remains for isolated diagnostics.
     bool gameCapture=false;
+    bool forceWindowCopy=false; // Isolated compatibility-backend regression tests.
     HWND gameWindow=nullptr;
     DWORD gamePid=0;
     uint64_t gameProcessStarted=0;
