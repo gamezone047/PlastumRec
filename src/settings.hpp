@@ -10,6 +10,9 @@ struct Settings {
     std::filesystem::path folder;
     int seconds=120, fps=30, quality=26, encoder=0, resolution=0;
     bool microphone=false, systemAudio=true, replayMode=false;
+    // The UI enables game capture. Desktop mode remains for isolated diagnostics.
+    bool gameCapture=false;
+    HWND gameWindow=nullptr;
     std::wstring micId;
     WORD keys[2]={MAKEWORD(VK_F9,0),MAKEWORD(VK_F11,0)};
 };

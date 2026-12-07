@@ -8,6 +8,7 @@
 - Compile locally as needed and run update tests only with isolated test copies. Build outputs are development artifacts, not installation updates.
 - After publishing and verifying a new release, remove older GitHub releases and their binary assets so only the latest release/build remains. Preserve source history and tags unless explicitly asked otherwise.
 - Keep the README's direct latest-release download link prominent. It must download only `PlastumRec.exe`, not a source archive or asset bundle.
+- The user authorized embedding a temporary game-capture DLL inside the standalone EXE. The app may extract it for direct game capture and clean it up after the game releases it; no separate helper download is required.
 
 ## Storage preference
 

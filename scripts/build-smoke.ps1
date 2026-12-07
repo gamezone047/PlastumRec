@@ -2,6 +2,7 @@ param([switch]$CaptureDiagnostics)
 $ErrorActionPreference = 'Stop'
 $diagnosticDefine = if ($CaptureDiagnostics) { '/DPLASTUMREC_CAPTURE_PROFILE' } else { '' }
 $root = Split-Path $PSScriptRoot -Parent
+& (Join-Path $PSScriptRoot 'build-game-hook.ps1')
 $vcvars = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2017\Community\VC\Auxiliary\Build\vcvars64.bat"
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (Test-Path $vswhere) {

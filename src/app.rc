@@ -1,4 +1,8 @@
 #include <windows.h>
+#ifndef PLASTUMREC_CAPTURE_DLL
+#define PLASTUMREC_CAPTURE_DLL "build/PlastumRecCapture.dll"
+#endif
+205 RCDATA PLASTUMREC_CAPTURE_DLL
 201 RCDATA "assets/header-banner.png"
 202 ICON "assets/app-generated.ico"
 203 RCDATA "assets/logo-generated.png"

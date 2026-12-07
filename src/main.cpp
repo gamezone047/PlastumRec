@@ -245,7 +245,7 @@ void createUI() {
     control(L"STATIC",L"Replay length (seconds)",DURATIONLABEL,24,324,270,22);
     control(L"EDIT",std::to_wstring(settings.seconds).c_str(),DURATION,310,318,270,28,WS_BORDER|WS_TABSTOP|ES_NUMBER);
     label(L"Output resolution",24,360,270); label(L"Frame rate",310,360,270);
-    combo(RESOLUTION,24,384,270,{L"Native — match display",L"1280 × 720 (720p)",L"1920 × 1080 (1080p)",L"2560 × 1440 (1440p)",L"3840 × 2160 (4K)"},settings.resolution);
+    combo(RESOLUTION,24,384,270,{L"Native — match game",L"1280 × 720 (720p)",L"1920 × 1080 (1080p)",L"2560 × 1440 (1440p)",L"3840 × 2160 (4K)"},settings.resolution);
     int fpsIndex=1; for(int i=0;i<4;++i) if(frameRates[i]==settings.fps) fpsIndex=i;
     combo(FPS,310,384,270,{L"24 FPS",L"30 FPS",L"60 FPS",L"120 FPS"},fpsIndex);
     label(L"Video quality",24,430); combo(QUALITY,310,424,270,{L"High quality",L"Balanced",L"Smaller files"},settings.quality==22?0:settings.quality==30?2:1);
@@ -325,14 +325,14 @@ LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             }
             if(id==ABOUT) {
                 auto resource=FindResourceW(nullptr,MAKEINTRESOURCEW(204),RT_RCDATA);
-                std::wstring body=L"PlastumRec — standalone native recorder\n\nH.265 GPU encoding, microphone AAC audio, replay in RAM.\nSettings and requested MP4s are saved. Updates use temporary EXE files.\nReplay has a 512 MB RAM limit.\n\n";
+                std::wstring body=L"PlastumRec — standalone native recorder\n\nH.265 GPU encoding, microphone AAC audio, replay in RAM.\nSettings and requested MP4s are saved. Updates use temporary EXE files. Game capture extracts a temporary helper DLL.\nReplay has a 512 MB RAM limit.\n\n";
                 if(resource) { auto bytes=(const char*)LockResource(LoadResource(nullptr,resource)); body+=wide(std::string(bytes,SizeofResource(nullptr,resource))); }
                 MessageBoxW(h,body.c_str(),L"About PlastumRec",MB_OK); return 0;
             }
             if(id==RECORD || id==STOP || id==SAVE || id==REPLAY) {
                 if(id==REPLAY) rememberMode(!replayActive);
                 id=captureAction(id);
-                if(id==RECORD) applySettings(false);
+                if(id==RECORD) { applySettings(false); if(settings.gameCapture) settings.gameWindow=gamecapture::selectTarget(); }
                 for(int button:{RECORD,SAVE,REPLAY,BROWSE,FOLDER,DURATION,FPS,QUALITY,HKREC,HKSAVE,RESOLUTION,MICROPHONE,MICDEVICE,SYSTEMAUDIO}) EnableWindow(GetDlgItem(h,button),FALSE);
                 commandPending=true; engine->send(id,id==RECORD?settings:Settings{}); setText(STATUS,L"Working...");
             } else if(id==BROWSE) browse(); else if(id==OPEN) { fs::create_directories(settings.folder); ShellExecuteW(h,L"open",settings.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL); }
@@ -381,11 +381,32 @@ void pollUpdates() {
         updateCheck=std::async(std::launch::async,[target]{return updater::check(target);});
     }
 }
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR commandLine,int show) {
+    // Packaging verification runs the actual release EXE without touching the
+    // user's running instance, settings, hotkeys or startup updater.
+    if(commandLine && std::wstring(commandLine)==L"--self-check") {
+        for(int id:{201,203,204,205}) {
+            auto resource=FindResourceW(instance,MAKEINTRESOURCEW(id),RT_RCDATA);
+            if(!resource || !SizeofResource(instance,resource)) return 2;
+            if(id==205) {
+                auto bytes=static_cast<const BYTE*>(LockResource(LoadResource(instance,resource)));
+                DWORD size=SizeofResource(instance,resource);
+                if(!bytes || size<sizeof(IMAGE_DOS_HEADER)) return 3;
+                IMAGE_DOS_HEADER dos{}; memcpy(&dos,bytes,sizeof(dos));
+                if(dos.e_magic!=IMAGE_DOS_SIGNATURE || dos.e_lfanew<0 ||
+                   uint64_t(dos.e_lfanew)+sizeof(IMAGE_NT_HEADERS64)>size) return 3;
+                IMAGE_NT_HEADERS64 pe{}; memcpy(&pe,bytes+dos.e_lfanew,sizeof(pe));
+                if(pe.Signature!=IMAGE_NT_SIGNATURE || pe.FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
+                   !(pe.FileHeader.Characteristics&IMAGE_FILE_DLL) || pe.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 3;
+            }
+        }
+        return FindResourceW(instance,MAKEINTRESOURCEW(202),RT_GROUP_ICON)?0:4;
+    }
     if(updater::installerMode()) return 0;
     HANDLE singleInstance=CreateMutexW(nullptr,TRUE,L"Local\\PlastumRec.SingleInstance");
     if(GetLastError()==ERROR_ALREADY_EXISTS) { HWND existing=FindWindowW(L"PlastumRecWindow",nullptr); if(existing) { ShowWindow(existing,SW_RESTORE); SetForegroundWindow(existing); } if(singleInstance) CloseHandle(singleInstance); return 0; }
     updater::cleanup();
+    gamecapture::cleanup();
     SetProcessDPIAware(); CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     Gdiplus::GdiplusStartupInput graphicsStartup; Gdiplus::GdiplusStartup(&graphicsToken,&graphicsStartup,nullptr);
     loadBrandImage(201,bannerStream,headerBanner); loadBrandImage(203,logoStream,brandLogo); enumerateMicrophones();
@@ -399,6 +420,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     wchar_t mic[4096]; GetPrivateProfileStringW(L"Settings",L"MicId",L"",mic,4096,configPath.c_str()); settings.micId=mic;
     settings.quality=get(L"Quality",26); if(settings.quality!=22 && settings.quality!=30) settings.quality=26;
     loadModeAndKeys(settings); replayActive=settings.replayMode;
+    settings.gameCapture=true;
     WNDCLASSEXW wc{}; wc.cbSize=sizeof(wc); wc.lpfnWndProc=wndProc; wc.hInstance=instance; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(202)); wc.hbrBackground=darkBackground; wc.lpszClassName=L"PlastumRecWindow"; RegisterClassExW(&wc);
     RECT rect{0,0,608,872}; AdjustWindowRectEx(&rect,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,FALSE,0);
     HWND h=CreateWindowExW(0,wc.lpszClassName,L"PlastumRec",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,instance,nullptr);

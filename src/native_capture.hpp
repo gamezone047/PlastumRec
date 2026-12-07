@@ -1,5 +1,6 @@
 #pragma once
 #include "settings.hpp"
+#include "game_capture.hpp"
 #include <wrl/client.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -147,6 +148,7 @@ public:
 
 // Primary-display capture through DXGI, without a Windows capture-border session.
 class Desktop {
+    std::unique_ptr<gamecapture::Capture> game;
     ComPtr<IDXGIOutputDuplication> duplication;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> raw, cursor;
@@ -172,34 +174,49 @@ public:
     UINT width=0,height=0;
     Desktop(const Settings& cfg) {
         UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        // Find the DXGI output for the Windows primary monitor, even when it
-        // belongs to a non-default GPU. Output index zero is not necessarily primary.
-        HMONITOR primary=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
         ComPtr<IDXGIFactory1> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"Enumerate graphics adapters");
         ComPtr<IDXGIAdapter1> adapter; ComPtr<IDXGIOutput> out; DXGI_OUTPUT_DESC od{};
-        for(UINT ai=0; !out; ++ai) {
-            ComPtr<IDXGIAdapter1> candidate;
-            HRESULT hr=factory->EnumAdapters1(ai,&candidate); if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics adapter");
-            for(UINT oi=0;;++oi) {
-                ComPtr<IDXGIOutput> outputCandidate; hr=candidate->EnumOutputs(oi,&outputCandidate);
-                if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics output");
-                DXGI_OUTPUT_DESC desc{}; check(outputCandidate->GetDesc(&desc),"Read display dimensions");
-                if(desc.AttachedToDesktop && desc.Monitor==primary) { adapter=candidate; out=outputCandidate; od=desc; break; }
+        UINT sourceW=0,sourceH=0; DXGI_FORMAT sourceFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+        if(cfg.gameCapture) {
+            game=std::make_unique<gamecapture::Capture>(cfg.gameWindow?cfg.gameWindow:gamecapture::selectTarget(),cfg.fps);
+            LUID wanted=game->adapter();
+            for(UINT i=0;;++i) {
+                ComPtr<IDXGIAdapter1> candidate; HRESULT hr=factory->EnumAdapters1(i,&candidate);
+                if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read game graphics adapter");
+                DXGI_ADAPTER_DESC1 desc{}; candidate->GetDesc1(&desc);
+                if(desc.AdapterLuid.HighPart==wanted.HighPart && desc.AdapterLuid.LowPart==wanted.LowPart) { adapter=candidate; break; }
             }
+            if(!adapter) throw std::runtime_error("The game's graphics adapter is unavailable.");
+            sourceW=game->width(); sourceH=game->height(); sourceFormat=DXGI_FORMAT(game->format());
+            POINT origin{}; ClientToScreen(game->window(),&origin);
+            desktop={origin.x,origin.y,origin.x+LONG(sourceW),origin.y+LONG(sourceH)};
+        } else {
+            HMONITOR primary=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
+            for(UINT ai=0; !out; ++ai) {
+                ComPtr<IDXGIAdapter1> candidate;
+                HRESULT hr=factory->EnumAdapters1(ai,&candidate); if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics adapter");
+                for(UINT oi=0;;++oi) {
+                    ComPtr<IDXGIOutput> outputCandidate; hr=candidate->EnumOutputs(oi,&outputCandidate);
+                    if(hr==DXGI_ERROR_NOT_FOUND) break; check(hr,"Read graphics output");
+                    DXGI_OUTPUT_DESC desc{}; check(outputCandidate->GetDesc(&desc),"Read display dimensions");
+                    if(desc.AttachedToDesktop && desc.Monitor==primary) { adapter=candidate; out=outputCandidate; od=desc; break; }
+                }
+            }
+            if(!out) throw std::runtime_error("The primary display is unavailable.");
+            desktop=od.DesktopCoordinates;
         }
-        if(!out) throw std::runtime_error("The primary display is unavailable.");
-        check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create primary-display capture device");
-        desktop=od.DesktopCoordinates;
-        UINT sourceW=desktop.right-desktop.left,sourceH=desktop.bottom-desktop.top;
-        ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
-        check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
-        DXGI_OUTDUPL_DESC description; duplication->GetDesc(&description);
-        if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
-            throw std::runtime_error("Rotated displays are not supported by this capture method.");
-        sourceW=description.ModeDesc.Width; sourceH=description.ModeDesc.Height;
+        check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"Create capture device");
+        if(!game) {
+            ComPtr<IDXGIOutput1> out1; check(out.As(&out1),"Desktop duplication is unavailable");
+            check(out1->DuplicateOutput(device.Get(),&duplication),"Start desktop capture (unlock the desktop)");
+            DXGI_OUTDUPL_DESC description{}; duplication->GetDesc(&description);
+            if(description.Rotation!=DXGI_MODE_ROTATION_IDENTITY && description.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
+                throw std::runtime_error("Rotated displays are not supported by this capture method.");
+            sourceW=description.ModeDesc.Width; sourceH=description.ModeDesc.Height;
+        }
         sourceWidth=sourceW; sourceHeight=sourceH;
         width=cfg.resolution?(UINT)outputWidths[cfg.resolution]:sourceW&~1u; height=cfg.resolution?(UINT)outputHeights[cfg.resolution]:sourceH&~1u;
-        D3D11_TEXTURE2D_DESC td{}; td.Width=sourceW; td.Height=sourceH; td.MipLevels=1; td.ArraySize=1; td.Format=DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count=1; td.Usage=D3D11_USAGE_DEFAULT; td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        D3D11_TEXTURE2D_DESC td{}; td.Width=sourceW; td.Height=sourceH; td.MipLevels=1; td.ArraySize=1; td.Format=sourceFormat; td.SampleDesc.Count=1; td.Usage=D3D11_USAGE_DEFAULT; td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
         check(device->CreateTexture2D(&td,nullptr,&raw),"Create desktop texture");
         check(device->CreateTexture2D(&td,nullptr,&cursor),"Create cursor texture");
         check(device->CreateShaderResourceView(raw.Get(),nullptr,&rawView),"Create desktop shader view");
@@ -229,6 +246,8 @@ public:
     }
     ~Desktop() { if(ownsFrame) duplication->ReleaseFrame(); }
     bool fresh() const { return freshFrame; }
+    void heartbeat() { if(game) game->heartbeat(); }
+    std::wstring sourceName() const { if(!game) return L""; wchar_t title[128]{}; GetWindowTextW(game->window(),title,128); return title; }
 #ifdef PLASTUMREC_TEST_PATTERN
     uint64_t testFreshFrames() const { return freshFrames; }
     RECT testBounds() const { return desktop; }
@@ -249,6 +268,12 @@ public:
 #ifdef PLASTUMREC_TEST_PATTERN
         if(!synthetic) {
 #endif
+        if(game) {
+            freshFrame=game->copy(device.Get(),context.Get(),raw.Get());
+            if(freshFrame) haveFrame=true;
+            POINT origin{}; ClientToScreen(game->window(),&origin);
+            desktop={origin.x,origin.y,origin.x+LONG(sourceWidth),origin.y+LONG(sourceHeight)};
+        } else {
         // Keep ownership between captures: releasing early makes DXGI copy every
         // intervening desktop update, even though we only need the latest one.
         if(ownsFrame) { ownsFrame=false; check(duplication->ReleaseFrame(),"Release desktop frame"); }
@@ -260,6 +285,7 @@ public:
             ComPtr<ID3D11Texture2D> texture; check(acquired.As(&texture),"Read desktop texture");
             context->CopyResource(raw.Get(),texture.Get()); haveFrame=true;
         } else if(hr!=DXGI_ERROR_WAIT_TIMEOUT) check(hr,"Display capture interrupted; stop and restart recording");
+        }
 #ifdef PLASTUMREC_TEST_PATTERN
         } else freshFrame=true;
 #endif
@@ -269,7 +295,7 @@ public:
         profileAcquired=clockTime();
 #endif
         CURSORINFO ci{sizeof(ci)};
-        bool showCursor=duplication && GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
+        bool showCursor=(!game || GetForegroundWindow()==game->window()) && GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING);
 #ifdef PLASTUMREC_TEST_PATTERN
         if(synthetic) showCursor=false;
 #endif
@@ -690,6 +716,7 @@ public:
         multimediaTask=AvSetMmThreadCharacteristicsW(L"Capture",&taskIndex);
     }
     ~Pipeline() { if(multimediaTask) AvRevertMmThreadCharacteristics(multimediaTask); if(timing) timeEndPeriod(1); }
+    std::wstring sourceName() const { return desktop->sourceName(); }
     UINT width() const { return desktop->width; } UINT height() const { return desktop->height; }
     void keyframe() { force=true; }
     int64_t waitTime() const {
@@ -706,6 +733,7 @@ public:
         return value;
     }
     void tick() {
+        desktop->heartbeat();
 #ifdef PLASTUMREC_CAPTURE_PROFILE
         int64_t entered=clockTime();
         ++wakeCount; if(previousTick) maxTickGap=std::max(maxTickGap,entered-previousTick); previousTick=entered;

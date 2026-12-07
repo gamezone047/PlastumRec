@@ -45,14 +45,21 @@ class Engine {
     }
     std::wstring state() const {
         auto s=std::wstring(recording?(replay?L"Replay capturing in RAM":L"Recording"):replay?(video.empty()?L"Replay armed - press Start":L"Replay stopped - Save replay or Start again"):L"Ready");
-        if(capture) s+=L" | "+capture->frameRate();
+        if(capture) { if(!capture->sourceName().empty()) s+=L" | "+capture->sourceName(); s+=L" | "+capture->frameRate(); }
         s+=cfg.systemAudio?L" | System on":L" | System off";
         s+=cfg.microphone?L" | Mic on":L" | Mic off";
         if(ramLimited) s+=L" | Replay shortened: 512 MB limit";
         return s;
     }
     void trim() {
-        if(video.empty()) return;
+        if(video.empty()) {
+            // A paused or unavailable source can delay its first image. Keep
+            // only a short audio lead-in while waiting, never an unbounded ring.
+            while(audio.size()>1 && audio.back().time-audio.front().time>2*native::second) {
+                bufferedBytes-=audio.front().data->size(); audio.pop_front();
+            }
+            return;
+        }
         int64_t cutoff=video.back().time-int64_t(cfg.seconds)*native::second;
         for(;;) {
             size_t next=1; while(next<video.size() && !video[next].key) ++next;
@@ -182,13 +189,23 @@ class Engine {
                     }
                     if(capture && native::clockTime()-lastStatus>5*native::second) { publish(state()); lastStatus=native::clockTime(); }
                 }
+            } catch(const gamecapture::SourceEnded& e) {
+                // Closing/resizing the source must not discard the replay the
+                // user was about to save. Drain completed frames and finalize.
+                try { stopRecording(true); }
+                catch(...) {
+                    capture.reset();
+                    if(recordingFile) { try { recordingFile->finish(); } catch(...) {} recordingFile.reset(); }
+                    recording=false; waitingKey=false;
+                }
+                publish(wide(e.what())+L" | "+state()); lastStatus=native::clockTime();
             } catch(const std::exception& e) {
                 if(quit) exitFailed=true;
                 // A failed replay export does not stop the live capture.
                 if(!(has && c.action==SAVE)) {
                     capture.reset();
                     if(recordingFile) { try { recordingFile->finish(); } catch(...) {} recordingFile.reset(); }
-                    recording=false; replay=false; waitingKey=false; video.clear(); audio.clear(); bufferedBytes=0;
+                    recording=false; waitingKey=false; video.clear(); audio.clear(); bufferedBytes=0;
                 }
                 publish(L"Error: "+wide(e.what())); lastStatus=native::clockTime();
             }

@@ -1,33 +1,35 @@
 # PlastumRec
 
-Native Windows C++17 display recorder with a dark-gray interface, generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit.
+Native Windows C++17 game recorder with a dark-gray interface, generated illustrated banner, custom red **rec** branding, and matching application icon. Windows 10/11, 64-bit. Version 2.0 captures a running DirectX 11 or DirectX 12 application directly, without the yellow desktop-capture border.
 
 ## Download
 
 ### [Download PlastumRec.exe — Windows 64-bit](https://github.com/gamezone047/PlastumRec/releases/latest/download/PlastumRec.exe)
 
-This link downloads **only the standalone application EXE** from the latest release. No source code, asset folders, or ZIP extraction is needed; the icon and artwork are built into the app. Save it in a writable folder and run it. Future versions update automatically from GitHub.
+This link downloads **only the standalone application EXE** from the latest release. No source code, asset folders, or manual ZIP extraction is needed; the icon, artwork, and game-capture helper are built into the app. Save it in a writable folder and run it. Future versions update automatically from GitHub.
 
 [Latest release notes](https://github.com/gamezone047/PlastumRec/releases)
 
 ## Standalone executable
 
-Run the downloaded `PlastumRec.exe`. Copy **just that file** wherever you want to keep it. No installer, FFmpeg, extracted libraries, image files, or Visual C++ runtime installation is needed. It uses Windows components and the installed graphics driver.
+Run the downloaded `PlastumRec.exe`. Copy **just that file** wherever you want to keep it. No installer, FFmpeg, separate DLL download, image files, or Visual C++ runtime installation is needed. It uses Windows components and the installed graphics driver. For direct game capture, the EXE automatically extracts its embedded helper DLL to an application-specific temporary location and loads it into the selected game.
 
-Normal recording writes only:
+Application files and recordings:
 
 - `plastumrec.ini` beside the executable, for settings.
 - MP4 recordings and saved replays in your chosen destination.
+- A temporary game-capture helper DLL, extracted automatically from the EXE.
 
-Keep the executable in a writable folder to save settings and install updates. Replay stays in RAM: no temporary clips, buffer directories, or logs. Updates temporarily create `.update.exe`, `.replacement.exe`, and `.previous.exe` files beside the app and clean them up after replacement. The app creates the chosen destination directory if necessary. No capture is uploaded.
+Keep the executable in a writable folder to save settings and install updates. Replay stays in RAM: no temporary clips, buffer directories, or logs. Updates temporarily create `.update.exe`, `.replacement.exe`, and `.previous.exe` files beside the app and clean them up after replacement. The app creates the chosen destination directory if necessary. The helper stops copying frames when recording stops. Cleanup is attempted when capture stops. Windows can keep the DLL loaded until the game exits; if it is still in use, cleanup is retried on a subsequent app launch. After an application update, a game still holding an older helper must be restarted before the new helper can be used. No capture is uploaded.
 
 ## Use
 
-1. Select the destination with **Browse**, then choose resolution, FPS, and video quality. The Windows **primary display** is always captured, using its owning graphics adapter. Old Display settings are ignored. Defaults are Native resolution, 30 FPS, and Balanced quality.
-2. The large two-position switch selects **Record mode** on the left or **Replay mode** on the right. The selected half is highlighted. Click the desired side, use Left/Right while focused, or press Space to toggle. Clicking the selected mode does nothing. Changing the mode does not start an idle recorder. The selected mode is remembered between launches. Restoring Replay mode leaves the buffer idle until Start is pressed.
-3. In **Record mode**, one full-width **Record / Stop** button starts and finishes a normal MP4. Save replay is hidden.
-4. In **Replay mode**, **Start / Stop** controls the rolling RAM buffer and **Save replay** exports the retained footage. Replay length is editable only in this mode (4–3600 seconds). Save is enabled only with footage available. Stop preserves the buffer; Start begins a fresh buffer. Each successful save consumes its interval so subsequent saved clips do not overlap.
-5. **Include system audio** is on by default. **Include microphone audio** is optional and off by default. Both are mixed into a single AAC track when enabled.
+1. Run a supported 64-bit DirectX 11 or DirectX 12 game/application. Set the options below, then bring the game to the foreground and press **F9** to start capturing it. The app can also select a single eligible running application when Record/Start is clicked; if several candidates are open, focus the intended game and use F9. The selected application remains the capture source when you switch windows. There is no automatic desktop-capture fallback.
+2. Select the destination with **Browse**, then choose resolution, FPS, and video quality. Defaults are Native game resolution, 30 FPS, and Balanced quality.
+3. The large two-position switch selects **Record mode** on the left or **Replay mode** on the right. The selected half is highlighted. Click the desired side, use Left/Right while focused, or press Space to toggle. Clicking the selected mode does nothing. Changing the mode does not start an idle recorder. The selected mode is remembered between launches. Restoring Replay mode leaves the buffer idle until Start is pressed.
+4. In **Record mode**, one full-width **Record / Stop** button starts and finishes a normal MP4. Save replay is hidden.
+5. In **Replay mode**, **Start / Stop** controls the rolling RAM buffer and **Save replay** exports the retained footage. Replay length is editable only in this mode (4–3600 seconds). Save is enabled only with footage available. Stop preserves the buffer; Start begins a fresh buffer. Each successful save consumes its interval so subsequent saved clips do not overlap.
+6. **Include system audio** is on by default. **Include microphone audio** is optional and off by default. Both are mixed into a single AAC track when enabled. System audio includes all playback on the selected Windows output device; it is not restricted to the captured game.
 
 | Action | Default shortcut |
 |---|---|
@@ -36,7 +38,7 @@ Keep the executable in a writable folder to save settings and install updates. R
 
 Settings still save and apply live, without an Apply button or a permanent explanatory label. Dropdowns and audio toggles apply immediately; typed values apply after a 500 ms pause. Custom Start/Stop and Save replay shortcuts are preserved. Duplicate or conflicting shortcuts are rejected. The main button and F9 both toggle capture. Repeated commands are ignored while a capture command is pending.
 
-Changing resolution, FPS, quality, or audio safely finalizes the manual file and continues in a new MP4, or restarts replay history. Changing modes during capture continues in the new mode. Save wanted replay footage before changing capture format or mode. Replay length, destination, and shortcuts update without restarting capture. A new destination affects subsequently created files. Invalid partial text edits leave the last valid settings active. Closing finalizes manual recording and discards unsaved replay.
+Changing resolution, FPS, quality, or audio safely finalizes the manual file and continues in a new MP4, or restarts replay history. Changing modes during capture continues in the new mode. Save wanted replay footage before changing capture format or mode. Replay length, destination, and shortcuts update without restarting capture. A new destination affects subsequently created files. Invalid partial text edits leave the last valid settings active. Closing PlastumRec finalizes manual recording and discards unsaved replay. If the game closes or its capture surface changes size, capture stops and any existing replay stays available to save. Start again after the game is ready.
 
 The recording-priority option and its GPU scheduling changes have been removed. Legacy PrioritizeRecording and Display entries are ignored and removed on the next settings save. Normal Windows GPU scheduling is used.
 
@@ -46,11 +48,13 @@ Video is H.265/HEVC Main, 8-bit 4:2:0, in MP4 with `hvc1` tagging. System audio 
 
 
 
-High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved submission rate, target, and new capture-frame delivery rate (for example, `60.0/60 FPS; 59.8 fresh`), refreshed about every five seconds. A large difference indicates that encoded frames are repeating the last available capture image. Fresh counts newly delivered capture frames, not a pixel-change analysis or the game's FPS; static scenes and the desktop compositor can also affect it. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
+High quality, Balanced, and Smaller files use NVIDIA quality targets 22, 26, and 30. Windows encoder controls can differ. Size depends on motion, resolution, and quality. Scaling preserves aspect ratio with black padding where needed. Record uses the currently selected FPS immediately. After warm-up, the status line shows the achieved submission rate, target, and new capture-frame delivery rate (for example, `60.0/60 FPS; 59.8 fresh`), refreshed about every five seconds. A large difference indicates that encoded frames are repeating the last available capture image. Fresh counts newly delivered game frames, not a pixel-change analysis or a measurement of the game's FPS. A paused or minimized game may stop presenting new frames. FPS is a target: missed capture deadlines extend frame durations to preserve real-time playback. 4K and 120 FPS require adequate hardware.
 
-Capture uses DXGI Desktop Duplication for the primary monitor. The app does not create a Windows Graphics Capture session, so it no longer triggers the yellow monitor-edge indicator. The small red rec indicator remains visible during capture. Capture uses deadline-based high-resolution waits and Windows multimedia scheduling. On supported NVIDIA drivers, a fixed eight-frame GPU queue lets capture continue while earlier frames encode; completed output is collected in order, and Stop drains the queue. Drivers without asynchronous support retain synchronous encoding. Transparent and inverted cursors are composited on the GPU without a desktop readback. Shaders are embedded in the EXE. These changes avoid per-frame CPU waits and keep queue memory independent of session length. Submitted frames can briefly lag in the encoder under load, so a replay includes the latest completed frames.
+Direct game capture copies frames from the selected application's DirectX presentation path into a fixed set of shared GPU textures. The recorder scales and encodes those frames separately. When all capture textures are busy, the helper skips a frame rather than waiting for the recorder. This path does not create a Windows Graphics Capture session and does not request the yellow monitor-edge indicator. It also excludes other desktop windows from the video. The small red rec indicator remains visible during capture.
 
-If the game stays smooth but the capture rate drops, leave GPU headroom by limiting the game's frame rate or reducing its graphics load. A fully occupied GPU can still delay desktop capture and encoding; selecting 60 FPS cannot guarantee 60 captured frames per second. A visible moving-counter test reproduced severe freezes at 99% GPU use even when the file reported a much higher FPS. Capping the running game at 30 FPS reduced GPU use to 21%; capture then delivered smooth counter changes and 60 encoded FPS. A 30 FPS game still contributes only 30 game images per second. The required game cap depends on available GPU headroom; 30 FPS is not an application requirement. Capture still needs GPU headroom for consistent frame delivery.
+The capture helper supports 64-bit DirectX 11 and DirectX 12 SDR applications using 8-bit RGBA/BGRA swap chains. DirectX 12 frames are transferred through Windows' D3D11-on-12 interoperability API. Applications that reject capture helpers or use other rendering APIs are not supported by this version. Unsupported capture reports an error instead of recording the desktop.
+
+The fixed encoder queue keeps memory independent of session length, and Stop drains completed output. A replay includes the latest completed frames. Game rendering, capture transfer, scaling, and encoding still share available hardware resources, so the selected FPS is a target, not a guarantee. A successful decode or a file reporting 60 FPS alone does not establish smooth motion; direct-capture validation must check the changing image contents as well.
 
 A single capture/encode pipeline runs only after Record is pressed. Replay stores compressed packets in RAM with a 512 MiB target cap, trimmed at keyframes. If the requested duration exceeds available buffer space, the app retains a shorter history and reports this. An export temporarily keeps its snapshot alive while capture continues, so total process memory can exceed the ring's cap. Long manual recordings stream directly to the final MP4.
 
@@ -59,27 +63,27 @@ Saved replay begins on a keyframe within the requested interval. It never exceed
 ## Limitations
 
 - Tested on NVIDIA hardware. Intel/AMD and Windows software HEVC paths need validation on matching systems.
-- Capture follows the Windows primary monitor and selects its owning DXGI adapter. Secondary displays cannot be selected. Multi-adapter selection is implemented but has only been tested on the available hardware. Rotated displays are currently unsupported.
+- Direct game capture requires a 64-bit DirectX 11 or DirectX 12 application with an 8-bit RGBA/BGRA SDR swap chain. DirectX 9/10, OpenGL, Vulkan, 32-bit games, and protected capture surfaces are not supported. Games that prevent helper loading may be incompatible. The recorder uses the game's graphics adapter; multi-adapter systems still need validation.
 - HDR tone mapping, webcam video, region capture, and automatic Windows startup are not implemented.
-- Locked desktops, protected content, display changes, and disconnected devices can interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
+- A game closing, changing its capture surface, or losing its graphics device can interrupt capture. Locked desktops, protected content, and disconnected devices can also interrupt capture. Reopen after changing microphone devices. Windows desktop-app microphone permission must allow access.
 - MP4 metadata is finalized when recording stops. A crash, forced termination, or disk failure can leave the requested MP4 incomplete. There are deliberately no on-disk recovery buffers. Unsaved replay is lost on exit.
 
 ## Build
 
-Install Visual Studio / Build Tools with **Desktop development with C++** and Windows SDK 10.0.17763 or newer (including C++/WinRT headers):
+Install Visual Studio / Build Tools with **Desktop development with C++** and Windows SDK 10.0.17763 or newer (including Direct3D 11/12 headers):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-Compiles C++17 with optimization, `/W4`, static C++ runtime, embedded manifest, artwork, icon, and license notices into `bin\PlastumRec.exe`. That file is also standalone. Alternatively:
+Builds the capture helper first, then compiles C++17 with optimization, `/W4`, static C++ runtime, embedded manifest, artwork, icon, helper DLL, and license notices into `bin\PlastumRec.exe`. Distribute only that EXE; the DLL in the build directory is a development artifact. Alternatively:
 
 ```powershell
 cmake -S . -B build-cmake -A x64
 cmake --build build-cmake --config Release
 ```
 
-`third_party/nvEncodeAPI.h` is NVIDIA's MIT-licensed API header, version 12.1. `third_party/minimp4.h` is the CC0 MP4 muxer; its HEVC configuration record is patched to carry encoder SPS profile/tier/level information and 4:2:0 metadata. Neither requires a shipped DLL. Notices are embedded and available through **About**. See `third_party/NOTICES.txt` for source locations and terms.
+`third_party/nvEncodeAPI.h` is NVIDIA's MIT-licensed API header, version 12.1. `third_party/minimp4.h` is the CC0 MP4 muxer; its HEVC configuration record is patched to carry encoder SPS profile/tier/level information and 4:2:0 metadata. The helper uses the BSD-licensed MinHook 1.3.4 sources under `third_party/minhook`; it is compiled and embedded rather than downloaded at runtime. Notices are embedded and available through **About**. See `third_party/NOTICES.txt` for source locations and terms.
 
 Brand sources are in `assets`; `GENERATION.md` records their generation prompts. `scripts/build-icon.ps1` produces the multi-resolution Windows icon from `icon-generated.png`.
 
@@ -92,7 +96,7 @@ Native smoke tests cover 720p/30 without audio and 1080p/60 with AAC microphone 
 .\scripts\verify-clips.ps1 -Folder 'G:\path\to\test-clips' -ToolsDirectory 'G:\path\to\development-tools'
 ```
 
-The standalone folder was checked before replay saving: only the EXE and settings file existed, and the selected output folder remained empty while replay ran. The executable imports Windows system libraries only and needs no accompanying runtime DLLs. Updater tests cover numeric versions, draft/prerelease exclusion, allowed release URLs, SHA-256 verification, and invalid executables.
+Earlier standalone tests checked that the selected output folder remained empty while replay ran. Version 2.0 additionally extracts the embedded capture helper temporarily; the download still needs no accompanying files. The executable imports Windows system libraries only. Updater tests cover numeric versions, draft/prerelease exclusion, allowed release URLs, SHA-256 verification, and invalid executables.
 
 ## Recording indicator
 
@@ -114,7 +118,7 @@ To publish a new build:
 2. Create release notes and run `scripts/publish-release.ps1 -Version 1.2.0 -NotesFile path/to/notes.txt`. This builds and uploads a **draft** release.
 3. Test the asset and publish the draft on GitHub. Alternatively, upload the tested EXE manually to a new GitHub Release tagged with the matching version. Name the asset `PlastumRec.exe` and mark the stable release as latest.
 
-Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. The current release is v1.8.1. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
+Drafts, prereleases, equal versions, and downgrades are ignored. Keep version tags immutable and increment the version for every new build. Only the latest release/build is retained on GitHub. Builds from v1.1.0 onward update automatically; older pre-updater builds need the current EXE installed manually once.
 
 ### v1.2.0 checks
 
@@ -194,10 +198,22 @@ py -3 .\tests\verify_motion.py G:\Codex\Temp\alternating.mp4 --mode alternating 
 - Retired controls and settings are covered by regression tests. Mode switching, capture toggles, remaining hotkeys, live settings, and startup-only updates remain covered.
 
 
-### v1.8.1 checks
+### v2.0.0 changes and checks
 
-- Removed the Windows Graphics Capture session entirely to eliminate its yellow monitor outline on Windows 10. Primary-monitor capture now uses DXGI Desktop Duplication.
-- Recording/replay controls, remembered idle mode, live settings, audio, and the red rec indicator remain in place. The border-producing session cannot be silently re-enabled by fallback.
-- Frame delivery under heavy GPU load can differ between capture methods. Rotated monitors remain unsupported with this path.
-- UI/hotkey/remembered-mode, audio/replay lifecycle, cursor rendering, and full MP4 decoding passed. All 120 synthetic alternating pictures decoded correctly.
-- The motion stress test failed at 98% GPU load: only 23 distinct fixture images in 153 encoded frames over six seconds. This is a confirmed performance trade-off, accepted for removing the border; a game FPS cap may be necessary. It is not claimed as a stutter fix.
+- Direct capture of a selected running 64-bit DirectX 11 or DirectX 12 SDR application replaces the production desktop-capture path.
+- The standalone EXE embeds and extracts its capture helper. Stopping capture stops frame copying; DLL cleanup respects the game's module lifetime.
+- Source closure or resize stops capture while retaining an existing replay for saving. The application never switches to desktop capture automatically.
+- A bounded three-texture queue preserves captured frames in order when GPU completion arrives in bursts. Startup discards frames captured before the encoder is ready. This avoids dropping queued images and repeatedly encoding the previous image.
+- Owned DirectX 11/12 moving-counter fixtures verify the actual decoded picture contents, including capture while another window completely covers the fixture. Native 1080p60 baseline checks passed. With artificial GPU load averaging about 97.5% and peaking at 98%, DX11 delivered 360 distinct images in 360 encoded frames; DX12 delivered 335 distinct images with no steady-state source-image loss and no hold longer than two frames. The final DX12 check after the startup fix preserved all 326 source images at about 96% average GPU usage; the source itself rendered roughly 54 FPS under that load.
+- A two-minute native 1080p60 replay soak saved four non-overlapping clips totaling 118 seconds. All decoded successfully. Private memory varied by about 1.45 MiB after warm-up and handle count by one. Three clips had no repeated counter images; one repeated a single image once.
+- Stop/restart reused one helper, closing/resizing the source retained the replay, an older loaded helper was rejected with a restart-game instruction, and test applications fully exited without hanging. The release executable's embedded artwork, icon, notices and x64 helper are checked with `PlastumRec.exe --self-check` without starting its UI or updater.
+- Validation used test applications on Windows 10 with an RTX 3070. A real-game test and the originally reported two-hour session have not been repeated. These results do not guarantee 60 distinct frames per second for every game or GPU load.
+
+Repeatable direct-capture checks (development only):
+
+```powershell
+.\scripts\build-game-tests.ps1
+.\scripts\test-game-capture.ps1
+.\scripts\test-game-lifecycle.ps1
+.\scripts\test-game-lifecycle.ps1 -Renderer dx12 -SourceEnd soak
+```
